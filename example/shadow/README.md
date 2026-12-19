@@ -1,3 +1,7 @@
+# Android sky reflections and camera depth
+
+Sky/ renders the camera view and six cube directions. Set the face size in Sky/uniforms/SkyCubeResolution.json. RenderChunk/ samples s_SkyCube for reflections and uses NearFar.xy with s_SceneDepthBuffer for shoreline foam. The hot path needs no shader-specific IDs. Use this folder as an include root alongside the Bedrock shader headers.
+
 # shadow-simple
 
 ```

@@ -1,0 +1,11 @@
+{
+  "name": "NearFar",
+  "type": "vec4",
+  "count": 1,
+  "default": [
+    0.05,
+    512.0,
+    0.0,
+    0.0
+  ]
+}

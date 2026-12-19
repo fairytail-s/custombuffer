@@ -7,7 +7,20 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 - `s_ScreenBuffer`: copy of the colour buffer drawn so far (half resolution when the game is not multisampled)
 - `s_SceneDepthBuffer`: copy of the depth buffer drawn so far (raw depth in `.r`, 0 to 1)
 - `s_ShadowMap`, `s_ShadowAll`, `s_ShadowColor`: shadow maps, including coloured shadows from glass and water
-- Every buffer is only copied or drawn when a shader actually uses it
+- `s_SkyCube` supplies the current Sky material on six mipmapped cube faces.
+- `NearFar.xy` supplies the near and far camera distances in blocks.
+
+## Sky reflection and camera depth
+
+See the [creator guides](docs/README.md) for [SkyCube reflections](docs/skycube.md) and [camera depth with NearFar](docs/nearfar.md).
+
+Use the [Sky and terrain example](example/shadow/). Supply both materials through an Android shader loader. The native LeviLauncher mod and the shader resource pack are separate installs.
+
+Only Sky sets `SkyCubeResolution.x`. Set the first value of [its default](example/shadow/Sky/uniforms/SkyCubeResolution.json) to an integer from 8 through 1024 and recompile the Sky material. The default is 128 pixels per face. Invalid settings keep the last valid size. No native rebuild is needed. Keep both `SkyCubeResolution` and `CB_SkyFace` active on the linked Sky program. The mod replays the sky quad once per face on the first eligible sky draw and every eight frames thereafter. During capture, `CB_SkyFace.x` is the face index in GLES order (+X, -X, +Y, -Y, +Z, -Z), y is the actual size, and zw is the viewport origin. The mod restores the original uniform and framebuffer afterward. The RGBA8 cube captures the Sky shader, excluding terrain and objects drawn separately.
+
+Declare `SAMPLERCUBE_HIGHP(s_SkyCube, s_SkyCube_REG);` in consumers. Bind a textureCube on a free slot (9 in this example). Sample with a world-space reflected direction. Before the first successful capture the material retains its original binding.
+
+Declare `uniform highp vec4 NearFar;` in a material with a live `u_proj` or `u_viewProj`. The mod derives positive distances from the GLES perspective depth endpoints once per program per frame, including reversed projections. It writes near to x and far to y and zeros zw during the draw. An unusable projection leaves the material default unchanged. The example uses [0.05, 512, 0, 0]. For conventional depth d in [0,1], linear depth is `NearFar.x * NearFar.y / mix(NearFar.y, NearFar.x, d)`. Use 1-d for reversed depth. The transparent terrain example uses this for shoreline foam.
 
 ## Requirements
 
@@ -23,16 +36,16 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 
 ## Screen and depth buffers
 
-Declare the samplers in the pass that needs them. The copy holds everything drawn before that pass.
+See [ScreenBuffer effects](docs/screenbuffer.md) for refraction and [SceneDepthBuffer effects](docs/scenedepthbuffer.md) for depth-based tinting. Each buffer captures on its first use per frame. Use the original viewport coordinates for both, even when the color texture is half resolution.
 
 ```glsl
 SAMPLER2D_AUTOREG(s_ScreenBuffer);
 SAMPLER2D_AUTOREG(s_SceneDepthBuffer);
 
-vec2 uv = gl_FragCoord.xy / vec2(textureSize(s_ScreenBuffer, 0));
-vec2 duv = gl_FragCoord.xy / vec2(textureSize(s_SceneDepthBuffer, 0));
+// Inside main, for a draw using the same viewport as the capture
+highp vec2 uv = (gl_FragCoord.xy - u_viewRect.xy) / u_viewRect.zw;
 vec3 screen = texture2D(s_ScreenBuffer, uv).rgb;
-float depth = texture2D(s_SceneDepthBuffer, duv).r;
+float depth = texture2D(s_SceneDepthBuffer, uv).r;
 ```
 
 - Keep the depth sampler on **Point** filtering.
