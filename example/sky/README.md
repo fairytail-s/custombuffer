@@ -2,9 +2,20 @@
 
 Use these Android GLES materials with Custom Buffers 1.2.0 and a compatible shader loader. The examples work independently of the shadow example.
 
-## Try an example
+## Run a prebuilt pack
 
-Set `WATER_EXAMPLE` in [utils/skywater.glsl](utils/skywater.glsl) to one of the values below and rebuild RenderChunk. The default is 4. If you use the prebuilt packs, activate one at a time because they replace the same materials.
+1. Enable `CustomBuffers.levipack` in LeviLauncher and restart Minecraft.
+2. Extract `SkyExamples.zip`. Import `4-Combined-Water.mcpack` for all four effects, or choose a single effect from the table below.
+3. Activate one example pack at a time. Disable any other pack that replaces Sky or RenderChunk.
+4. Load a world with clear water and a shallow shore. Look across the water for reflections, then look down at submerged block edges to check refraction and foam.
+
+If the sky changes but the water stays flat, check that the native mod is enabled and the shader loader picked up both materials. The cubemap captures the sky only. Nearby buildings and trees appear in the screen copy if they were visible when it was captured.
+
+## Edit an example
+
+For the capture side, start with the [Sky material README](Sky/README.md). For the water effects, use the switch below.
+
+Set `WATER_EXAMPLE` in [utils/skywater.glsl](utils/skywater.glsl) to one of the values below and rebuild RenderChunk. The default is 4.
 
 | Value | Example | What to look for |
 | --- | --- | --- |
