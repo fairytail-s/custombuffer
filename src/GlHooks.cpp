@@ -85,7 +85,20 @@ constexpr unsigned kRevalidateFrames = 60;
 constexpr unsigned kVerifyMask = 1023;
 constexpr GLenum GL_ATTACHMENT_RED_SIZE = 0x8212, GL_ATTACHMENT_ALPHA_SIZE = 0x8215;
 
+constexpr GLenum kTextureMS = 0x9100, kBindingMS = 0x9104;
 struct Gl {
+    GLuint (*CreateShader)(GLenum);
+    void (*ShaderSource)(GLuint, GLsizei, const char* const*, const GLint*);
+    void (*CompileShader)(GLuint);
+    void (*DeleteShader)(GLuint);
+    GLuint (*CreateProgram)();
+    void (*AttachShader)(GLuint, GLuint);
+    void (*GetProgramiv)(GLuint, GLenum, GLint*);
+    void (*Uniform1i)(GLint, GLint);
+    void (*BindSampler)(GLuint, GLuint);
+    void (*TexStorage2DMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean);
+    void (*CopyImageSubData)(GLuint, GLenum, GLint, GLint, GLint, GLint,
+                             GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
     void (*BindFramebuffer)(GLenum, GLuint);
     void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
     void (*DrawElements)(GLenum, GLsizei, GLenum, const void*);
@@ -177,6 +190,8 @@ struct Own {
     bool failed = false;
 };
 struct Units {
+    unsigned bindingFrame = 0;
+    GLint samplerLocations[kKinds + 4] = {-1,-1,-1,-1,-1,-1};
     GLint cube = -1, face = -1, resolution = -1, nearFar = -1, projection = -1;
     mutable unsigned planeFrame = 0;
     mutable bool measured = false, planesValid = false;
@@ -213,7 +228,15 @@ struct Shadow {
     bool allCreated = false, allFailed = false, allReadValid = false;
     unsigned allFrame = 0xFFFFFFFFu;    // frame in which the all-casters map was started (depth copied, colour cleared)
 };
+struct DepthResolve {
+    GLuint program = 0, scratch = 0;
+    GLint source = -1, params = -1;
+    int width = 0, height = 0, samples = 0;
+    GLenum format = 0;
+    bool failed = false;
+};
 struct Probe {
+    Attach attachment;
     bool known = false, ok = false;
     GLuint fbo = 0;
     void* surface = nullptr;
@@ -233,6 +256,7 @@ void setEnabled(GLenum cap, GLboolean on);
 
 struct State {
     SkyCube sky;
+    DepthResolve depthResolve;
     void* ctx = nullptr;
     unsigned frame = 0;
     unsigned epoch = 0;
@@ -246,7 +270,7 @@ struct State {
     Shadow sh;
     GLuint fallback[kKinds] = {0, 0};
     GLuint lastProgram = 0;
-    const Units* lastUnits = nullptr;
+    Units* lastUnits = nullptr;
 };
 State& state() {
     static thread_local State s;
@@ -259,10 +283,20 @@ bool queryAttachment(const Attach& a, int& w, int& h, GLenum& format, int& sampl
     GLint iw = 0, ih = 0, fmt = 0, ms = 0;
     if (a.texture) {
         real.ActiveTexture(GL_TEXTURE0 + kScratchUnit);
-        real.BindTexture(GL_TEXTURE_2D, a.object);
-        real.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &iw);
-        real.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &ih);
-        real.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &fmt);
+        real.GetIntegerv(GL_SAMPLES, &ms);
+        GLenum target = GL_TEXTURE_2D;
+        GLint previous = 0;
+        if (ms > 0) {
+            real.GetIntegerv(kBindingMS, &previous);
+            real.BindTexture(kTextureMS, a.object);
+            if (real.GetError() == 0) target = kTextureMS;
+            else ms = 0; // EXT_multisampled_render_to_texture uses ordinary 2D storage
+        }
+        if (target == GL_TEXTURE_2D) real.BindTexture(target, a.object);
+        real.GetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH, &iw);
+        real.GetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &ih);
+        real.GetTexLevelParameteriv(target, 0, GL_TEXTURE_INTERNAL_FORMAT, &fmt);
+        if (target == kTextureMS) real.BindTexture(target, previous);
     } else {
         real.BindRenderbuffer(GL_RENDERBUFFER, a.object);
         real.GetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &iw);
@@ -399,6 +433,8 @@ void skip(State& st, Kind kind) {
     st.own[kind].valid = false;
 }
 
+#include "DepthResolve.inc"
+
 void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, int vy, int vw, int vh, int w, int h, GLenum format,
                    int samples, bool known) {
     Own& own = st.own[kind];
@@ -445,7 +481,11 @@ void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, 
             forcedRead = true;
         }
     }
-    real.BlitFramebuffer(vx, vy, vx + vw, vy + vh, 0, 0, dw, dh, kind == kDepth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT, static_cast<GLenum>(filter));
+    const bool resolved = kind == kDepth && samples > 0 &&
+        resolveNearestDepth(st.depthResolve, st.probe[kDepth], vx, vy, vw, vh);
+    if (!resolved)
+        real.BlitFramebuffer(vx, vy, vx + vw, vy + vh, 0, 0, dw, dh,
+                             kind == kDepth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT, filter);
     if (forcedRead) real.ReadBuffer(static_cast<GLenum>(prevRead));
     restore(saved);
 
@@ -480,6 +520,7 @@ bool measureScene(State& st, Kind kind, GLuint fbo, void* surface, Probe& pr) {
     } else {
         Attach attach;
         if (!currentAttachment(kind == kDepth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, attach)) return false;
+        pr.attachment = attach;
         if (!queryAttachment(attach, w, h, format, samples)) return false;
         if (real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
     }
@@ -496,7 +537,7 @@ bool measureScene(State& st, Kind kind, GLuint fbo, void* surface, Probe& pr) {
     pr.height = h;
     pr.samples = samples;
     pr.format = format;
-    if (kind == kDepth && samples != 0) return false;
+
     (void)st;
     return kind == kDepth ? depthFormatOk(format) : screenFormatOk(format);
 }
@@ -536,6 +577,8 @@ void capture(State& st, Kind kind) {
 }
 
 struct Bind {
+    GLint skyFace = -1;
+    float previousFace[16]{};
     int cubeUnit = -1, prevCube = 0, nearFar = -1;
     float previousPlanes[16]{};
     int unit[kKinds] = {-1, -1};
@@ -549,14 +592,19 @@ struct Bind {
     GLint program = 0;
 };
 
-GLint lookupUnit(GLuint program, Kind kind) {
-    GLint unit = -1;
-    const GLint loc = real.GetUniformLocation(program, kSamplerName[kind]);
-    if (loc >= 0) {
-        real.GetUniformiv(program, loc, &unit);
-        if (unit < 0 || unit >= kTrackedUnits) unit = -1;
+// A reused GLES program can be assigned different units on a pack switch.
+// Query active samplers once per frame, never for untagged programs.
+void refreshBindings(GLuint program, Units& u, unsigned frame) {
+    if (u.bindingFrame == frame) return;
+    u.bindingFrame = frame;
+    GLint* slots[] = {&u.unit[kScreen], &u.unit[kDepth], &u.cube,
+                      &u.shadowSampler, &u.allSampler, &u.colorSampler};
+    for (size_t i = 0; i < std::size(slots); ++i) {
+        if (u.samplerLocations[i] < 0) continue;
+        GLint unit = -1;
+        real.GetUniformiv(program, u.samplerLocations[i], &unit);
+        *slots[i] = unit >= 0 && unit < kTrackedUnits ? unit : -1;
     }
-    return unit;
 }
 
 GLint trackedActive(State& st) {
@@ -580,27 +628,21 @@ GLint trackedTexture(State& st, GLint unit) {
 }
 
 const Units* unitsFor(State& st, GLuint program) {
-    if (st.lastUnits && st.lastProgram == program) return st.lastUnits;
+    if (st.lastUnits && st.lastProgram == program) {
+        refreshBindings(program, *st.lastUnits, st.frame);
+        return st.lastUnits;
+    }
     auto known = st.unitsOf.find(program);
     if (known == st.unitsOf.end()) {
         Units u;
-        for (int k = 0; k < kKinds; ++k) u.unit[k] = lookupUnit(program, static_cast<Kind>(k));
+        constexpr const char* names[] = {kSamplerName[kScreen], kSamplerName[kDepth], "s_SkyCube",
+                                         "s_ShadowMap", "s_ShadowAll", "s_ShadowColor"};
+        for (size_t i = 0; i < std::size(names); ++i)
+            u.samplerLocations[i] = real.GetUniformLocation(program, names[i]);
+        u.bindingFrame = st.frame - 1;
         u.shadowPassLoc = real.GetUniformLocation(program, "ShadowPass");
         u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
-        const GLint sloc = real.GetUniformLocation(program, "s_ShadowMap");
-        if (sloc >= 0) {
-            GLint unit = -1;
-            real.GetUniformiv(program, sloc, &unit);
-            if (unit >= 0 && unit < kTrackedUnits) u.shadowSampler = unit;
-        }
         u.transPassLoc = real.GetUniformLocation(program, "ShadowTransparentPass");
-        auto samplerUnit = [&](const char* name) {
-            const GLint loc = real.GetUniformLocation(program, name);
-            GLint unit = -1;
-            if (loc >= 0) real.GetUniformiv(program, loc, &unit);
-            return (unit >= 0 && unit < kTrackedUnits) ? unit : -1;
-        };
-        u.cube = samplerUnit("s_SkyCube");
         u.face = real.GetUniformLocation(program, "CB_SkyFace");
         if (u.face >= 0) u.resolution = real.GetUniformLocation(program, "SkyCubeResolution");
         u.nearFar = real.GetUniformLocation(program, "NearFar");
@@ -608,8 +650,6 @@ const Units* unitsFor(State& st, GLuint program) {
             u.projection = real.GetUniformLocation(program, "u_proj");
             if (u.projection < 0) u.projection = real.GetUniformLocation(program, "u_viewProj");
         }
-        u.allSampler = samplerUnit("s_ShadowAll");
-        u.colorSampler = samplerUnit("s_ShadowColor");
         u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
         u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
         u.modelLoc = real.GetUniformLocation(program, "u_model");
@@ -619,6 +659,7 @@ const Units* unitsFor(State& st, GLuint program) {
     }
     st.lastProgram = program;
     st.lastUnits = &known->second;
+    refreshBindings(program, *st.lastUnits, st.frame);
     return st.lastUnits;
 }
 
@@ -627,6 +668,31 @@ Bind bindBuffers(State& st, GLint program) {
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
+    if (units->face >= 0 && units->cube < 0) {
+        auto& sky = st.sky;
+        if (!sky.firstProgram || sky.firstDrawFrame != st.frame) {
+            if (sky.firstProgram != GLuint(program)) {
+                sky.invalidate();
+                sky.size = units->resolution < 0 ? 64 : 128;
+            }
+            sky.firstProgram = GLuint(program);
+            sky.firstDrawFrame = st.frame;
+            if (units->resolution >= 0) {
+                float setting[16]{};
+                real.GetUniformfv(program, units->resolution, setting);
+                const float side = setting[0];
+                if (side >= 8 && side <= 1024 && side == std::floor(side) && int(side) != sky.size) {
+                    sky.size = int(side);
+                    sky.refresh = true;
+                }
+            }
+        }
+        GLint vp[4];
+        real.GetIntegerv(GL_VIEWPORT, vp);
+        bind.skyFace = units->face;
+        real.GetUniformfv(program, bind.skyFace, bind.previousFace);
+        real.Uniform4f(bind.skyFace, -1, float(sky.size), float(vp[0]), float(vp[1]));
+    }
     if (units->projection >= 0) {
         if (!units->measured || units->planeFrame != st.frame) {
             float matrix[16]{};
@@ -705,6 +771,10 @@ Bind bindBuffers(State& st, GLint program) {
 }
 
 void unbindBuffers(const Bind& bind) {
+    if (bind.skyFace >= 0) {
+        const float* v = bind.previousFace;
+        real.Uniform4f(bind.skyFace, v[0],v[1],v[2],v[3]);
+    }
     if (bind.nearFar >= 0) {
         const float* saved = bind.previousPlanes;
         real.Uniform4f(bind.nearFar, saved[0],saved[1],saved[2],saved[3]);
@@ -909,7 +979,7 @@ void replayDraw(const Bind& bind, bool instanced, Redraw&& redraw) {
     State& st = state();
     const Units* units = unitsFor(st, static_cast<GLuint>(bind.program));
     if (units->face >= 0 && units->cube < 0) {
-        renderSky(st.sky, st.frame, bind.program, *units, redraw);
+        renderSky(st.sky, st.frame, *units, redraw);
         return;
     }
     const bool opaque = units->shadowPassLoc >= 0;
@@ -1043,6 +1113,7 @@ void onContextChanged(State& st, void* ctx) {
     ++st.epoch;
     st.sh = Shadow{};
     st.sky = SkyCube{};
+    st.depthResolve = DepthResolve{};
     for (int k = 0; k < kKinds; ++k) {
         st.own[k] = Own{};
         st.fallback[k] = 0;
@@ -1134,6 +1205,8 @@ void bindTextureDetour(GLenum target, GLuint texture) {
 }
 void forgetProgram(GLuint program) {
     State& st = state();
+    auto it = st.unitsOf.find(program);
+    if (it != st.unitsOf.end() && it->second.face >= 0) st.sky.invalidate();
     st.unitsOf.erase(program);
     if (st.lastProgram == program) {
         st.lastProgram = 0;
@@ -1433,7 +1506,11 @@ bool installGlHooks() {
     LOAD(UseProgram); LOAD(LinkProgram); LOAD(DeleteProgram); LOAD(DeleteFramebuffers); LOAD(DeleteRenderbuffers);
     LOAD(FramebufferTextureLayer); LOAD(FramebufferRenderbuffer); LOAD(TexImage2D); LOAD(RenderbufferStorage); LOAD(RenderbufferStorageMultisample); LOAD(ReadBuffer);
     LOAD(Uniform4f); LOAD(Viewport); LOAD(Clear); LOAD(ClearDepthf); LOAD(DepthMask); LOAD(DepthFunc); LOAD(DrawBuffers); LOAD(PolygonOffset); LOAD(GetFloatv); LOAD(ClearColor); LOAD(ColorMask); LOAD(GetBooleanv);
+    LOAD(CreateShader); LOAD(ShaderSource); LOAD(CompileShader); LOAD(DeleteShader);
+    LOAD(CreateProgram); LOAD(AttachShader); LOAD(GetProgramiv); LOAD(Uniform1i); LOAD(BindSampler);
 #undef LOAD
+    real.TexStorage2DMultisample = reinterpret_cast<decltype(real.TexStorage2DMultisample)>(::dlsym(gles, "glTexStorage2DMultisample"));
+    real.CopyImageSubData = reinterpret_cast<decltype(real.CopyImageSubData)>(::dlsym(gles, "glCopyImageSubData"));
     real.ProgramBinary = reinterpret_cast<decltype(real.ProgramBinary)>(::dlsym(gles, "glProgramBinary"));
     if (!complete) return false;
 

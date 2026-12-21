@@ -20,35 +20,41 @@ bool projectionPlanes(const float* m, float& nearZ, float& farZ) {
 constexpr GLenum kCube = 0x8513, kCubeBinding = 0x8514, kPositiveX = 0x8515;
 constexpr GLenum kWrapR = 0x8072, kCullFace = 0x0B44;
 struct SkyCube {
-    GLuint texture = 0, fbo = 0;
-    int size = 128;
-    unsigned frame = 0;
-    bool attempted = false, valid = false;
+    GLuint texture = 0, spare = 0, fbo = 0, sourceFbo = 0;
+    int size = 128, spareSize = 0, publishedSize = 0;
+    unsigned frame = 0, firstDrawFrame = 0;
+    GLuint firstProgram = 0;
+    bool valid = false, refresh = false;
+
+    void invalidate() {
+        valid = false;
+        firstProgram = 0;
+    }
 };
 
+// The camera and face draws share a linked GLES uniform. Each glUniform4f
+// takes effect in submission order, even on deferred mobile renderers.
 template<class Redraw>
-void renderSky(SkyCube& cube, unsigned frame, GLuint program, const Units& u, Redraw&& draw) {
-    if (u.face < 0 || u.resolution < 0 || (cube.attempted && frame - cube.frame < 8)) return;
-    cube.attempted = true;
-    cube.frame = frame;
-    float setting[16]{}, previous[16]{};
-    real.GetUniformfv(program, u.resolution, setting);
-    real.GetUniformfv(program, u.face, previous);
-    const float value = setting[0];
-    int side = (value >= 8 && value <= 1024 && value == std::floor(value)) ? int(value) : cube.size;
-
-    GLint oldFbo, oldCube, vp[4];
+void renderSky(SkyCube& cube, unsigned frame, const Units& u, Redraw&& draw) {
+    const bool first = !cube.valid || cube.frame != frame;
+    if (first && cube.valid && !cube.refresh && frame - cube.frame < 8) return;
+    const int side = cube.size;
+    GLint oldFbo, oldRead, oldCube, vp[4];
     real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldFbo);
+    real.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
     real.GetIntegerv(kCubeBinding, &oldCube);
     real.GetIntegerv(GL_VIEWPORT, vp);
+    if (vp[2] <= 0 || vp[3] <= 0) return;
     if (!cube.fbo) real.GenFramebuffers(1, &cube.fbo);
-    if (!cube.fbo) return;
-    GLuint tex = cube.texture;
-    const bool resize = !tex || side != cube.size;
-    if (resize) {
-        real.GenTextures(1, &tex);
-        if (!tex) return;
-        real.BindTexture(kCube, tex);
+    if (!first && !cube.sourceFbo) real.GenFramebuffers(1, &cube.sourceFbo);
+    if (!cube.fbo || (!first && !cube.sourceFbo)) return;
+    if (!cube.spare || cube.spareSize != side) {
+        if (cube.spare) real.DeleteTextures(1, &cube.spare);
+        cube.spare = 0;
+        real.GenTextures(1, &cube.spare);
+        if (!cube.spare) return;
+        cube.spareSize = side;
+        real.BindTexture(kCube, cube.spare);
         int levels = 1;
         for (int s = side; s > 1; s >>= 1) ++levels;
         real.TexStorage2D(kCube, levels, GL_RGBA8, side, side);
@@ -58,39 +64,56 @@ void renderSky(SkyCube& cube, unsigned frame, GLuint program, const Units& u, Re
             real.TexParameteri(kCube, wrap, GL_CLAMP_TO_EDGE);
         real.BindTexture(kCube, oldCube);
     }
+    // Never draw into the texture water can sample. Later layers start
+    // with the previous complete base level and retain their own blending.
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, cube.fbo);
-    real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, kPositiveX, tex, 0);
-    if (real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, oldFbo);
-        if (resize) real.DeleteTextures(1, &tex);
-        return;
-    }
-    constexpr GLenum caps[] = {GL_BLEND, GL_DEPTH_TEST, GL_SCISSOR_TEST, GL_RASTERIZER_DISCARD, kCullFace};
-    GLboolean enabled[5], mask[4];
+    if (!first) real.BindFramebuffer(GL_READ_FRAMEBUFFER, cube.sourceFbo);
+    constexpr GLenum caps[] = {GL_DEPTH_TEST, GL_SCISSOR_TEST, GL_RASTERIZER_DISCARD, kCullFace};
+    GLboolean enabled[4], mask[4];
     real.GetBooleanv(GL_COLOR_WRITEMASK, mask);
-    for (int i=0; i<5; ++i) {
+    for (int i=0; i<4; ++i) {
         enabled[i] = real.IsEnabled(caps[i]);
         real.Disable(caps[i]);
     }
+    float clear[4]{};
+    if (first) {
+        real.GetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+        real.ClearColor(0,0,0,0);
+    }
     real.ColorMask(1,1,1,1);
     real.Viewport(0,0,side,side);
-    // Sky's original full-screen quad covers each entire face. No texture
-    // is sampled from this framebuffer during the six synchronous redraws.
+    bool complete = true;
     for (int i=0; i<6; ++i) {
-        if (i) real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, kPositiveX+i, tex, 0);
+        real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, kPositiveX+i, cube.spare, 0);
+        if (!first)
+            real.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, kPositiveX+i, cube.texture, 0);
+        if (real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+            (!first && real.CheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)) {
+            complete = false;
+            break;
+        }
+        if (first) real.Clear(GL_COLOR_BUFFER_BIT);
+        else real.BlitFramebuffer(0,0,side,side,0,0,side,side,GL_COLOR_BUFFER_BIT,GL_NEAREST);
         real.Uniform4f(u.face, float(i), float(side), float(vp[0]), float(vp[1]));
         draw();
     }
-    real.Uniform4f(u.face, previous[0], previous[1], previous[2], previous[3]);
+    if (first) real.ClearColor(clear[0],clear[1],clear[2],clear[3]);
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, oldFbo);
+    real.BindFramebuffer(GL_READ_FRAMEBUFFER, oldRead);
     real.Viewport(vp[0],vp[1],vp[2],vp[3]);
     real.ColorMask(mask[0],mask[1],mask[2],mask[3]);
-    for (int i=0; i<5; ++i) setEnabled(caps[i],enabled[i]);
-    real.BindTexture(kCube, tex);
+    for (int i=0; i<4; ++i) setEnabled(caps[i],enabled[i]);
+    if (!complete) {
+        cube.spareSize = 0; // recreate failed storage on retry
+        return;
+    }
+    real.BindTexture(kCube, cube.spare);
     real.GenerateMipmap(kCube);
     real.BindTexture(kCube, oldCube);
-    if (resize && cube.texture) real.DeleteTextures(1, &cube.texture);
-    cube.texture = tex;
-    cube.size = side;
+    if (real.GetError() != 0) return;
+    std::swap(cube.texture, cube.spare);
+    std::swap(cube.publishedSize, cube.spareSize);
+    cube.frame = frame;
     cube.valid = true;
+    cube.refresh = false;
 }

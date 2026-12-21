@@ -36,7 +36,11 @@ The mod reads the value from the active Sky program at capture time. An invalid 
 
 The mod replays the Sky draw for all six faces, generates mipmaps, and restores the original draw state. It captures on the first eligible Sky draw and refreshes on the next eligible draw after at least eight frames.
 
-Keep both `SkyCubeResolution` and [CB_SkyFace](../example/shadow/Sky/uniforms/CB_SkyFace.json) active in the linked Sky program. A compiler can remove a uniform that never affects the output. The example vertex shader uses the requested side length to scale the cube quad's clip coordinates while preserving its screen coverage.
+Keep [CB_SkyFace](../example/shadow/Sky/uniforms/CB_SkyFace.json) active in each contributing program. The camera always draws with face -1, even when the pack supplies a different default. The first layer determines the size for the frame. Programs without `SkyCubeResolution` can lead a capture at 64 pixels per side. The Android example requests 128.
+
+Only the first layer clears the faces. Subsequent layers start from the previous complete image and use their own blending. After each six-face pass the mod generates mipmaps and swaps the finished cube into the sampling slot. A failed update leaves the previous complete image available.
+
+`SkyCubeResolution` must be active to override the default. A compiler can remove a uniform that never affects the output. The example vertex shader uses the requested side length to scale the cube quad's clip coordinates while preserving its screen coverage.
 
 | Component | Value during capture |
 | --- | --- |
