@@ -1,7 +1,7 @@
 #ifndef SKY_WATER_GLSL
 #define SKY_WATER_GLSL
 
-// 1 sky reflection, 2 refraction, 3 depth tint and foam, 4 combined
+// 1 flipped scene reflection, 2 refraction, 3 depth tint and foam, 4 combined
 #ifndef WATER_EXAMPLE
 #define WATER_EXAMPLE 4
 #endif
@@ -9,7 +9,7 @@
 #if WATER_EXAMPLE == 1 || WATER_EXAMPLE == 4
 SAMPLERCUBE_HIGHP(s_SkyCube, s_SkyCube_REG);
 #endif
-#if WATER_EXAMPLE == 2 || WATER_EXAMPLE == 4
+#if WATER_EXAMPLE != 3
 SAMPLER2D_HIGHP(s_ScreenBuffer, s_ScreenBuffer_REG);
 #endif
 #if WATER_EXAMPLE == 3 || WATER_EXAMPLE == 4
@@ -22,9 +22,7 @@ highp float linearDepth(highp float d) {
 #endif
 
 highp vec3 shadeWater(highp vec3 color, highp vec3 eye, highp vec3 normal) {
-#if WATER_EXAMPLE != 1
     highp vec2 uv = (gl_FragCoord.xy - u_viewRect.xy) / u_viewRect.zw;
-#endif
 #if WATER_EXAMPLE == 2 || WATER_EXAMPLE == 4
     // The screen copy can be half size. Apply the offset in viewport pixels.
     if (textureSize(s_ScreenBuffer, 0).x > 1) {
@@ -45,10 +43,15 @@ highp vec3 shadeWater(highp vec3 color, highp vec3 eye, highp vec3 normal) {
     }
 #endif
 #if WATER_EXAMPLE == 1 || WATER_EXAMPLE == 4
-    highp vec4 sky = textureCube(s_SkyCube, reflect(eye, normal));
+    highp vec4 reflection;
+    if (textureSize(s_ScreenBuffer, 0).x > 1) {
+        reflection = vec4(texture2D(s_ScreenBuffer, vec2(uv.x, 1.0 - uv.y)).rgb, 1.0);
+    } else {
+        reflection = textureCube(s_SkyCube, reflect(eye, normal));
+    }
     float facing = clamp(dot(-eye, normal), 0.0, 1.0);
     float fresnel = 0.04 + 0.96 * pow(1.0 - facing, 5.0);
-    color = mix(color, sky.rgb, sky.a * fresnel);
+    color = mix(color, reflection.rgb, reflection.a * fresnel);
 #endif
     return color;
 }

@@ -30,10 +30,15 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 
 ## Switching shader packs
 
-Apply the pack in Minecraft. The mod reads active GLES sampler assignments
-on first use each frame. Relinking, replacing or deleting a tagged sky
-program invalidates the previous sky capture. Minecraft must load the new
-materials before these changes take effect.
+Apply the pack in Minecraft. The mod watches GLES program changes, including
+links and binary loads on shared compiler threads. It checks active sampler
+slots once per frame. If a reload event is missed, it repeats uniform
+discovery on the next use after 8, 16 and 32 frames, then every 48–60 frames.
+This continues even for shaders that initially exposed no custom uniforms.
+
+Minecraft must load the materials. Editing files on disk alone does not
+trigger a reload. If the new pack stops drawing tagged sky layers, the
+previous cubemap expires after eight frames.
 
 ## Screen and depth buffers
 
@@ -121,6 +126,6 @@ Both produce `CustomBuffers.so` and `CustomBuffers.levipack`.
 Run the renderer tests without an Android device from the repository root on Linux.
 
 ```sh
-g++ -std=c++20 -O1 -Iinclude tests/fake_gl_test.cpp -o /tmp/fake_gl_test
+g++ -std=c++20 -pthread -O1 -Iinclude tests/fake_gl_test.cpp -o /tmp/fake_gl_test
 /tmp/fake_gl_test
 ```

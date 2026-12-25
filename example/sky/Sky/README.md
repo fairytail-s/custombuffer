@@ -31,7 +31,7 @@ The default is 128. Use a whole number from 8 through 1024. Rebuild only Sky aft
 
 The [vertex shader](vertex.sc) draws the sky quad. The [fragment shader](fragment.sc) chooses the camera ray or a cube direction. Face zero is valid, so check that the face size is positive before switching to cube rendering.
 
-Keep `CB_SkyFace` active in each sky layer. The camera draws first with face -1. On refresh frames the first layer sets the size and clears the faces. Later layers draw over the previous result. Each completed layer is available to [the water shader](../utils/skywater.glsl) with mipmaps. The mod skips capture if the Sky program itself samples the cube.
+Keep `CB_SkyFace` active in each sky layer. The camera draws first with its original uniforms. Leave the default face size at zero. On refresh frames the first layer sets the size and clears the faces. Later layers draw over the previous result. Each completed layer is available to [the water shader](../utils/skywater.glsl) with mipmaps. The mod skips capture if the Sky program itself samples the cube.
 
 Keep `SkyCubeResolution` active in the first layer to request a custom size. If that layer only uses `CB_SkyFace`, the mod uses 64 pixels per face.
 

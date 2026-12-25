@@ -32,12 +32,33 @@ struct SkyCube {
     }
 };
 
-// The camera and face draws share a linked GLES uniform. Each glUniform4f
-// takes effect in submission order, even on deferred mobile renderers.
+// Only called after the game has submitted the visible draw.
 template<class Redraw>
-void renderSky(SkyCube& cube, unsigned frame, const Units& u, Redraw&& draw) {
+void renderSky(SkyCube& cube, unsigned frame, GLuint program, const Units& u, Redraw&& draw) {
+    if (!cube.firstProgram || cube.firstDrawFrame != frame) {
+        if (cube.firstProgram != program) {
+            cube.invalidate();
+            cube.size = u.resolution < 0 ? 64 : 128;
+        }
+        cube.firstProgram = program;
+        cube.firstDrawFrame = frame;
+        if (u.resolution >= 0) {
+            float setting[16]{};
+            real.GetUniformfv(program, u.resolution, setting);
+            const float side = setting[0];
+            if (side >= 8 && side <= 1024 && side == std::floor(side) && int(side) != cube.size) {
+                cube.size = int(side);
+                cube.refresh = true;
+            }
+        }
+    }
     const bool first = !cube.valid || cube.frame != frame;
     if (first && cube.valid && !cube.refresh && frame - cube.frame < 8) return;
+    // glUniform4f targets the current program, even if the cached location
+    // came from a different one. Skip replay after a missed program switch.
+    GLint current = 0;
+    real.GetIntegerv(GL_CURRENT_PROGRAM, &current);
+    if (current != static_cast<GLint>(program)) return;
     const int side = cube.size;
     GLint oldFbo, oldRead, oldCube, vp[4];
     real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldFbo);
@@ -82,7 +103,8 @@ void renderSky(SkyCube& cube, unsigned frame, const Units& u, Redraw&& draw) {
     }
     real.ColorMask(1,1,1,1);
     real.Viewport(0,0,side,side);
-    bool complete = true;
+    float original[16]{};
+    bool complete = true, modified = false;
     for (int i=0; i<6; ++i) {
         real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, kPositiveX+i, cube.spare, 0);
         if (!first)
@@ -94,9 +116,15 @@ void renderSky(SkyCube& cube, unsigned frame, const Units& u, Redraw&& draw) {
         }
         if (first) real.Clear(GL_COLOR_BUFFER_BIT);
         else real.BlitFramebuffer(0,0,side,side,0,0,side,side,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+        if (i == 0) {
+            real.GetUniformfv(program, u.face, original);
+            modified = true;
+        }
         real.Uniform4f(u.face, float(i), float(side), float(vp[0]), float(vp[1]));
         draw();
     }
+    // A later attachment can fail after some faces have already drawn.
+    if (modified) real.Uniform4f(u.face, original[0], original[1], original[2], original[3]);
     if (first) real.ClearColor(clear[0],clear[1],clear[2],clear[3]);
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, oldFbo);
     real.BindFramebuffer(GL_READ_FRAMEBUFFER, oldRead);

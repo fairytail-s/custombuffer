@@ -9,7 +9,7 @@ Use these Android GLES materials with Custom Buffers 1.2.0 and a compatible shad
 3. Activate one example pack at a time. Disable any other pack that replaces Sky or RenderChunk.
 4. Load a world with clear water and a shallow shore. Look across the water for reflections, then look down at submerged block edges to check refraction and foam.
 
-If the sky changes but the water stays flat, check that the native mod is enabled and the shader loader picked up both materials. The cubemap captures the sky only. Nearby buildings and trees appear in the screen copy if they were visible when it was captured.
+Reflection modes sample the captured scene at `vec2(uv.x, 1.0 - uv.y)`. This mirrors the image across the middle of the viewport, so reflected objects can shift away from the shoreline when you tilt the camera. The sky cubemap supplies the reflection when the screen copy is unavailable.
 
 ## Edit an example
 
@@ -19,10 +19,10 @@ Set `WATER_EXAMPLE` in [utils/skywater.glsl](utils/skywater.glsl) to one of the 
 
 | Value | Example | What to look for |
 | --- | --- | --- |
-| 1 | Sky reflection | Look across still water at sunset. The sky reflection strengthens at shallow angles. |
+| 1 | Flipped reflection | Look across still water at a tree or building. Its mirrored image strengthens at shallow angles. |
 | 2 | Screen refraction | Look through water at straight block edges. The color lookup shifts by up to two viewport pixels. |
 | 3 | Depth tint and foam | Stand next to submerged steps. The water darkens with depth and a narrow band of foam marks the shore. |
-| 4 | Combined | Compare the reflected sky, displaced color, and stationary shoreline in one view. |
+| 4 | Combined | Compare the mirrored scene, displaced color, and stationary shoreline in one view. |
 
 ## Build the materials
 

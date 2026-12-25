@@ -36,7 +36,7 @@ The mod reads the value from the active Sky program at capture time. An invalid 
 
 The mod replays the Sky draw for all six faces, generates mipmaps, and restores the original draw state. It captures on the first eligible Sky draw and refreshes on the next eligible draw after at least eight frames.
 
-Keep [CB_SkyFace](../example/shadow/Sky/uniforms/CB_SkyFace.json) active in each contributing program. The camera always draws with face -1, even when the pack supplies a different default. The first layer determines the size for the frame. Programs without `SkyCubeResolution` can lead a capture at 64 pixels per side. The Android example requests 128.
+Keep [CB_SkyFace](../example/shadow/Sky/uniforms/CB_SkyFace.json) active in each contributing program. The visible draw keeps Minecraft’s original uniforms. Use a zero face size or negative face index for the camera. Only the offscreen draws change `CB_SkyFace`, and the mod restores all four components after capture. The first layer determines the size for the frame. Programs without `SkyCubeResolution` can lead a capture at 64 pixels per side. The Android example requests 128.
 
 Only the first layer clears the faces. Subsequent layers start from the previous complete image and use their own blending. After each six-face pass the mod generates mipmaps and swaps the finished cube into the sampling slot. A failed update leaves the previous complete image available.
 

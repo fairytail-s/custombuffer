@@ -12,6 +12,7 @@ $input v_texcoord0, v_color0, v_fog, v_lightmapUV, v_shadow, v_rel, v_sun
 #endif
 
 #ifdef TRANSPARENT
+  SAMPLER2D_HIGHP(s_ScreenBuffer, s_ScreenBuffer_REG);
   SAMPLERCUBE_HIGHP(s_SkyCube, s_SkyCube_REG);
   SAMPLER2D_HIGHP(s_SceneDepthBuffer, s_SceneDepthBuffer_REG);
   uniform highp vec4 NearFar;
@@ -80,15 +81,25 @@ void main() {
       highp vec3 normal = faceNormal(v_rel);
       if (abs(normal.y) > 0.9 && v_color0.a < 0.95 && ShadowTransparentPass.x < 0.5) {
         highp vec3 eye = normalize(v_rel);
-        highp vec4 sky = textureCube(s_SkyCube, reflect(eye, normal));
+        // Viewport UVs work with both full- and half-resolution scene copies.
+        highp vec2 uv = (gl_FragCoord.xy - u_viewRect.xy) / u_viewRect.zw;
+        highp vec4 reflection;
+        if (textureSize(s_ScreenBuffer, 0).x > 1) {
+          reflection = vec4(texture2D(s_ScreenBuffer, vec2(uv.x, 1.0 - uv.y)).rgb, 1.0);
+        } else {
+          reflection = textureCube(s_SkyCube, reflect(eye, normal));
+        }
         float fresnel = 0.04 + 0.96 * pow(1.0 - clamp(dot(-eye, normal), 0.0, 1.0), 5.0);
-        diffuse.rgb = mix(diffuse.rgb, sky.rgb, sky.a * fresnel);
-        highp vec2 uv = gl_FragCoord.xy / vec2(textureSize(s_SceneDepthBuffer, 0));
-        highp float d = texture2D(s_SceneDepthBuffer, uv).r;
-        highp float behind = NearFar.x * NearFar.y / mix(NearFar.y, NearFar.x, d);
-        highp float here = NearFar.x * NearFar.y / mix(NearFar.y, NearFar.x, gl_FragCoord.z);
-        float foam = 1.0 - smoothstep(0.0, 0.35, max(behind - here, 0.0));
-        diffuse.rgb = mix(diffuse.rgb, vec3_splat(0.95), 0.45 * foam);
+        diffuse.rgb = mix(diffuse.rgb, reflection.rgb, reflection.a * fresnel);
+
+        // Shoreline depth stays at the original water pixel.
+        if (textureSize(s_SceneDepthBuffer, 0).x > 1) {
+          highp float d = texture2D(s_SceneDepthBuffer, uv).r;
+          highp float behind = NearFar.x * NearFar.y / mix(NearFar.y, NearFar.x, d);
+          highp float here = NearFar.x * NearFar.y / mix(NearFar.y, NearFar.x, gl_FragCoord.z);
+          float foam = 1.0 - smoothstep(0.0, 0.35, max(behind - here, 0.0));
+          diffuse.rgb = mix(diffuse.rgb, vec3_splat(0.95), 0.45 * foam);
+        }
       }
     #endif
     diffuse.rgb = mix(diffuse.rgb, v_fog.rgb, v_fog.a);
