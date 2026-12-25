@@ -56,6 +56,22 @@ vec3 ray = cubePass ? cubeDirection(v_faceUV, CB_SkyFace.x) : v_worldPos;
 gl_FragColor = vec4(skyGradient(normalize(ray), GameTimeOfDay.x), 1.0);
 ```
 
+### Give reflections their own sky color
+
+You can write the cubemap color directly to `gl_FragColor` inside `SKY_CUBE_PASS` and then use `return;` to skip the rest of `main()`. This example uses a simple gradient for reflections and keeps the time-of-day sky for the camera.
+
+```glsl
+void main() {
+    if (SKY_CUBE_PASS) {
+        vec3 dir = normalize(cubeDirection(v_faceUV, CB_SkyFace.x));
+        vec3 color = mix(vec3(0.8, 0.9, 1.0), vec3(0.2, 0.4, 0.8), max(dir.y, 0.0));
+        gl_FragColor = vec4(color, 1.0);
+        return;
+    }
+    gl_FragColor = vec4(skyGradient(normalize(v_worldPos), GameTimeOfDay.x), 1.0);
+}
+```
+
 > [!IMPORTANT]
 > Keep `s_SkyCube` out of the Sky program. The mod skips capture for a program that samples the same cube it would render into.
 

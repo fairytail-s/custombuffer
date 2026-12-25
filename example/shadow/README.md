@@ -1,6 +1,6 @@
 # Android sky reflections and camera depth
 
-RenderChunk mirrors the scene vertically with one `s_ScreenBuffer` lookup. If the scene copy is unavailable, water samples `s_SkyCube` instead. Shoreline foam uses `NearFar.xy` and the original, unflipped depth coordinates. Set the fallback cube size in Sky/uniforms/SkyCubeResolution.json. Use this folder as an include root alongside the Bedrock shader headers.
+RenderChunk projects the mirrored world direction for one `s_ScreenBuffer` lookup at any rendered water distance. If the direction leaves the screen or the scene copy is unavailable, water samples `s_SkyCube` instead. Shoreline foam uses `NearFar.xy` and the original, unflipped depth coordinates. Set the fallback cube size in Sky/uniforms/SkyCubeResolution.json. Use this folder as an include root alongside the Bedrock shader headers.
 
 # shadow-simple
 

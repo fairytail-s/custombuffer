@@ -1,4 +1,7 @@
 $input v_texcoord0, v_color0, v_fog, v_lightmapUV, v_shadow, v_rel, v_sun
+#ifdef TRANSPARENT
+    $input v_localXZ, v_sourceAlpha
+#endif
 
 #include <bgfx_shader.sh>
 
@@ -16,6 +19,7 @@ $input v_texcoord0, v_color0, v_fog, v_lightmapUV, v_shadow, v_rel, v_sun
   SAMPLERCUBE_HIGHP(s_SkyCube, s_SkyCube_REG);
   SAMPLER2D_HIGHP(s_SceneDepthBuffer, s_SceneDepthBuffer_REG);
   uniform highp vec4 NearFar;
+  #include <utils/watersurface.glsl>
 #endif
 
 #define SHADOW_RECEIVER 1
@@ -67,7 +71,8 @@ void main() {
       diffuse *= color;
     #endif
 
-    diffuse.rgb *= texture2D(s_LightMapTexture, v_lightmapUV).xyz;
+    vec3 waterLight = texture2D(s_LightMapTexture, v_lightmapUV).xyz;
+    diffuse.rgb *= waterLight;
 
     #ifdef SHADOW_RECEIVE
       float skyExposure = clamp(v_lightmapUV.y * 1.2, 0.0, 1.0);
@@ -77,32 +82,40 @@ void main() {
       }
     #endif
 
+    // The scene copy already includes fog. Fog the base before compositing it.
+    diffuse.rgb = mix(diffuse.rgb, v_fog.rgb, v_fog.a);
     #ifdef TRANSPARENT
       highp vec3 normal = faceNormal(v_rel);
-      if (abs(normal.y) > 0.9 && v_color0.a < 0.95 && ShadowTransparentPass.x < 0.5) {
-        highp vec3 eye = normalize(v_rel);
+      if (abs(normal.y) > 0.9 && v_sourceAlpha < 0.95 && ShadowTransparentPass.x < 0.5) {
+        normal = waterNormal(normal);
+        highp vec3 eye = normalize(v_rel - ViewPositionAndTime.xyz);
         // Viewport UVs work with both full- and half-resolution scene copies.
         highp vec2 uv = (gl_FragCoord.xy - u_viewRect.xy) / u_viewRect.zw;
         highp vec4 reflection;
-        if (textureSize(s_ScreenBuffer, 0).x > 1) {
-          reflection = vec4(texture2D(s_ScreenBuffer, vec2(uv.x, 1.0 - uv.y)).rgb, 1.0);
+        highp vec3 reflected = reflect(eye, normal);
+        highp vec4 clip = mul(u_viewProj, vec4(reflected, 0.0));
+        highp float w = clip.w;
+        if (w > 0.0 && all(lessThanEqual(abs(clip.xy), vec2_splat(w)))
+            && textureSize(s_ScreenBuffer, 0).x > 1) {
+            highp vec2 reflectedUV = 0.5 + 0.5 * clip.xy / w;
+            reflection = vec4(texture2D(s_ScreenBuffer, reflectedUV).rgb, 1.0);
         } else {
-          reflection = textureCube(s_SkyCube, reflect(eye, normal));
+            reflection = textureCube(s_SkyCube, reflected);
         }
         float fresnel = 0.04 + 0.96 * pow(1.0 - clamp(dot(-eye, normal), 0.0, 1.0), 5.0);
         diffuse.rgb = mix(diffuse.rgb, reflection.rgb, reflection.a * fresnel);
 
         // Shoreline depth stays at the original water pixel.
-        if (textureSize(s_SceneDepthBuffer, 0).x > 1) {
-          highp float d = texture2D(s_SceneDepthBuffer, uv).r;
+        if (textureSize(s_SceneDepthBuffer, 0).x > 7 && NearFar.x > 0.0 && NearFar.y > NearFar.x) {
+          ivec2 size = textureSize(s_SceneDepthBuffer, 0);
+          ivec2 pixel = clamp(ivec2(uv * vec2(size)), ivec2(0), size - ivec2(1));
+          highp float d = texelFetch(s_SceneDepthBuffer, pixel, 0).r;
           highp float behind = NearFar.x * NearFar.y / mix(NearFar.y, NearFar.x, d);
           highp float here = NearFar.x * NearFar.y / mix(NearFar.y, NearFar.x, gl_FragCoord.z);
-          float foam = 1.0 - smoothstep(0.0, 0.35, max(behind - here, 0.0));
-          diffuse.rgb = mix(diffuse.rgb, vec3_splat(0.95), 0.45 * foam);
+          if (d < 1.0) diffuse = addFoam(diffuse, behind - here, waterLight);
         }
       }
     #endif
-    diffuse.rgb = mix(diffuse.rgb, v_fog.rgb, v_fog.a);
     gl_FragColor = diffuse;
   #else
     gl_FragColor = vec4_splat(0.0);
