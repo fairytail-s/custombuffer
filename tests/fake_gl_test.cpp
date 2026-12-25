@@ -1,11 +1,11 @@
 // Host-side check of the hook logic against a fake GL (no device needed):
 //   g++ -std=c++20 -O1 -Iinclude -Ivendor tests/fake_gl_test.cpp -o /tmp/fake_gl_test -ldl && /tmp/fake_gl_test
+#define CB_FAKE_GL
 #include "../src/GlHooks.cpp"
 #include <cstdio>
 #include <map>
 #include <vector>
 #include <string>
-namespace pl::memory { int hook(FuncPtr, FuncPtr, FuncPtr*, HookPriority) { return -1; } bool unhook(FuncPtr, FuncPtr) { return false; } }
 
 using namespace buffers;
 // ---------------- fake GL ----------------
@@ -13,21 +13,24 @@ namespace fake {
 using G = buffers::GLenum;
 std::map<std::string,int> calls;
 int curProgram=0, active=0, drawFbo=0, readFbo=0, rb=0, readBuffer=0x8CE0, nextTex=100, nextFbo=10;
-int bound[32];
+int bound[32], cubes[32]{}, face=-1, seenCube=0;
+float sizeSetting=64, planes[4]={3,4,5,6}, seenPlanes[2]{}, projection[16]{};
+std::vector<int> faces;
+void GenerateMipmap(G){++calls["mips"];}
 unsigned lastDepthFormat=0; int blendOn=1, colorMaskOn=1, colorClears=0; std::vector<int> castFbos; int shadowPassVal=0; int shadowDraws=0, shadowDrawFbo=-1, shadowDrawVp=0, shadowTexAtDraw=-1; int depthFunc=0x0203, depthMask=0, scissorOn=1, depthTest=1, polyOff=0; int vp[4]={0,0,2400,1200};
 
 int sceneTexSamples=0; bool fboComplete=true; int progUnit[16][2]; // [prog][kind]
 int drawSeenUnit3=-1; int errorOnce=0;
 #define C(n) ++calls[n]
 void GetIntegerv(G p, int* v){ C("GetIntegerv");
-  switch(p){case 0x8B8D:*v=curProgram;break;case 0x84E0:*v=0x84C0+active;break;case 0x8069:*v=bound[active];break;
+  switch(p){case kCubeBinding:*v=cubes[active];break;case 0x8B8D:*v=curProgram;break;case 0x84E0:*v=0x84C0+active;break;case 0x8069:*v=bound[active];break;
   case 0x8CA6:*v=drawFbo;break;case 0x8CAA:*v=readFbo;break;case 0x8CA7:*v=rb;break;case 0x0BA2:for(int i=0;i<4;i++)v[i]=vp[i];break;
   case 0x0C02:*v=readBuffer;break;case 0x0B74:*v=depthFunc;break;case 0x0B72:*v=depthMask;break;case 0x80A9:*v=0;break;default:*v=0;} }
 unsigned char IsEnabled(G c){C("IsEnabled"); return c==0x0C11?scissorOn:(c==0x0B71?depthTest:(c==0x8037?polyOff:(c==0x0BE2?blendOn:0)));}
 void Enable(G c){C("Enable"); if(c==0x0C11)scissorOn=1; if(c==0x0B71)depthTest=1; if(c==0x8037)polyOff=1; if(c==0x0BE2)blendOn=1;}
 void Disable(G c){C("Disable"); if(c==0x0C11)scissorOn=0; if(c==0x0B71)depthTest=0; if(c==0x8037)polyOff=0; if(c==0x0BE2)blendOn=0;}
 G GetError(){return 0;}
-void ActiveTexture(G t){C("ActiveTexture");active=t-0x84C0;} void BindTexture(G,unsigned t){C("BindTexture");bound[active]=t;}
+void ActiveTexture(G t){C("ActiveTexture");active=t-0x84C0;} void BindTexture(G target,unsigned t){C("BindTexture");(target==kCube?cubes:bound)[active]=t;}
 void GetTexLevelParameteriv(G,int,G p,int*v){C("GetTexLevelParameteriv"); *v = p==0x1000?2400:(p==0x1001?1200:0x8058);}
 void GetRenderbufferParameteriv(G,G,int*v){C("GetRbParam");*v=0;} void BindRenderbuffer(G,unsigned r){C("BindRenderbuffer");rb=r;}
 void GetFramebufferAttachmentParameteriv(G,G,G p,int*v){C("GetFbAttach"); *v = p==0x8CD0?0x1702:(p==0x8CD1?7:0);}
@@ -39,6 +42,8 @@ void FramebufferTexture2D(G,G,G,unsigned,int){C("FramebufferTexture2D");}
 void BindFramebuffer(G t,unsigned f){C("BindFramebuffer"); if(t==0x8CA8||t==0x8D40)readFbo=f; if(t==0x8CA9||t==0x8D40)drawFbo=f;}
 void BlitFramebuffer(int,int,int,int,int,int,int,int,unsigned,G){C("BlitFramebuffer");}
 int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
+  if(p==11) return !strcmp(n,"CB_SkyFace")?600:!strcmp(n,"SkyCubeResolution")?601:-1;
+  if(p==12) return !strcmp(n,"s_SkyCube")?602:!strcmp(n,"NearFar")?603:!strcmp(n,"u_viewProj")?604:-1;
   if(p==7){ if(!strcmp(n,"ShadowPass")) return 500; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"ShadowRes")) return 502; return -1; }
   if(p==8){ if(!strcmp(n,"ShadowTransparentPass")) return 510; if(!strcmp(n,"ShadowRes")) return 502; return -1; }   // transparent caster
   if(p==10){ if(!strcmp(n,"ShadowPass")) return 530; if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"ShadowCull")) return 531; if(!strcmp(n,"GameTimeOfDay")) return 532; if(!strcmp(n,"u_model")) return 533; return -1; }   // terrain caster with culling
@@ -47,13 +52,21 @@ int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
 float settingsX=0.0f, settingsY=0.0f;
 float modelM[16]; float timeOfDay=0.0f; float cullZ=1.0f;
 void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
+  if(loc==600){v[0]=float(face);return;}
+  if(loc==601){v[0]=sizeSetting;return;}
+  if(loc==603){std::copy_n(planes,4,v);return;}
+  if(loc==604){std::copy_n(projection,16,v);return;}
   if(loc==533){ for(int i=0;i<16;i++) v[i]=modelM[i]; return; }
   if(loc==531){ v[0]=64.0f; v[1]=400.0f; v[2]=cullZ; v[3]=0.0f; return; }
   if(loc==532){ v[0]=timeOfDay; v[1]=v[2]=v[3]=0.0f; return; }
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
-void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
-void DrawElements(G,int,G,const void*){C("DrawElements"); drawSeenUnit3=bound[3]; if(shadowPassVal){++shadowDraws; castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
-void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530) shadowPassVal=(int)x;}
+void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==602){*v=9;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
+void DrawElements(G,int,G,const void*){C("DrawElements"); if(curProgram==11&&face>=0) faces.push_back(face);
+ if(curProgram==12){seenCube=cubes[9];seenPlanes[0]=planes[0];seenPlanes[1]=planes[1];}
+ drawSeenUnit3=bound[3]; if(shadowPassVal){++shadowDraws; castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
+void Uniform4f(int loc,float x,float y,float z,float w){
+ if(loc==600)face=int(x);
+ if(loc==603){planes[0]=x;planes[1]=y;planes[2]=z;planes[3]=w;}C("Uniform4f"); if(loc==500||loc==510||loc==530) shadowPassVal=(int)x;}
 void Viewport(int a,int b,int c,int d){C("Viewport"); vp[0]=a;vp[1]=b;vp[2]=c;vp[3]=d;}
 void Clear(unsigned){C("Clear");} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
 void DepthFunc(G f){C("DepthFunc"); depthFunc=f;} void DrawBuffers(int,const G*){C("DrawBuffers");} void PolygonOffset(float,float){C("PolygonOffset");}
@@ -172,9 +185,9 @@ int main(){
     // program without ShadowPass is never cast
     useProgramDetour(6); fake::shadowDraws=0; drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::shadowDraws==0);
     // resolution comes from the material's ShadowRes.x and is applied once per frame
-    { useProgramDetour(7); fake::settingsX=1024.0f; { State& st=state(); endFrame(st); } fake::shadowDraws=0;
+    { useProgramDetour(7); fake::settingsX=512.0f; { State& st=state(); endFrame(st); } fake::shadowDraws=0;
       drawElementsDetour(4,6,0x1403,nullptr);
-      CHECK(state().sh.size==1024 && fake::shadowDrawVp==1024 && fake::shadowDraws==3);   // maps recreated at the new size
+      CHECK(state().sh.size==512 && fake::shadowDrawVp==512 && fake::shadowDraws==3);   // maps recreated at the new size
       CHECK(!state().sh.readValid);                                                       // old-size map is never read
       fake::settingsX=99999.0f; { State& st=state(); endFrame(st); }
       drawElementsDetour(4,6,0x1403,nullptr);
@@ -287,6 +300,38 @@ int main(){
     CHECK(fake::calls["GetUniformfv"]==52);
     std::printf("culling checks done\n"); }
 
+  {
+    r.GenerateMipmap=fake::GenerateMipmap;
+    fake::fboComplete=true;
+    fake::active=3; fake::cubes[3]=45;fake::cubes[9]=92;
+    fake::drawFbo=22;fake::vp[2]=1090;fake::vp[3]=800;
+    onContextChanged(state(),fakeCtx);
+    auto draw=[](int p){useProgramDetour(p);drawElementsDetour(4,6,0x1403,nullptr);};
+    draw(11); draw(11);
+    CHECK(fake::faces==std::vector<int>({0,1,2,3,4,5}));
+    CHECK(fake::face==-1 && fake::drawFbo==22 && fake::vp[2]==1090 && fake::vp[3]==800);
+    CHECK(fake::cubes[3]==45 && fake::calls["mips"]==1 && state().sky.size==64);
+    for(int i=0;i<7;i++){frameEnd(); draw(11);}
+    CHECK(fake::faces.size()==6);
+    fake::sizeSetting=256;frameEnd();draw(11);
+    CHECK(fake::faces.size()==12 && fake::calls["mips"]==2 && state().sky.size==256);
+    fake::sizeSetting=9.5f;
+    for(int i=0;i<8;i++)frameEnd();
+    draw(11);CHECK(state().sky.size==256);
+    float* m=fake::projection;
+    for(int sign:{1,-1}){
+      frameEnd();
+      m[10]=-sign*101.f/99.f; m[11]=-1; m[14]=-sign*200.f/99.f;
+      draw(12);
+      CHECK(std::abs(fake::seenPlanes[0]-1)<.0001 && std::abs(fake::seenPlanes[1]-100)<.001);
+      CHECK(fake::planes[0]==3 && fake::planes[1]==4 && fake::planes[2]==5 && fake::planes[3]==6);
+      CHECK(fake::seenCube==int(state().sky.texture) && fake::seenCube>0 && fake::cubes[9]==92 && fake::active==3);
+    }
+    frameEnd();m[11]=0;draw(12);CHECK(fake::seenPlanes[0]==3&&fake::seenPlanes[1]==4);
+    onContextChanged(state(),fakeCtx); CHECK(!state().sky.valid);
+    fake::fboComplete=false;draw(11);CHECK(!state().sky.valid && fake::drawFbo==22);
+    std::printf("Sky cube and NearFar checks done\n");
+  }
   std::printf("%s (%d failures)\n",fails?"FAILED":"all checks passed",fails);
   return fails?1:0;
 }

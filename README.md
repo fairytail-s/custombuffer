@@ -7,7 +7,8 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 - `s_ScreenBuffer`: copy of the colour buffer drawn so far (half resolution when the game is not multisampled)
 - `s_SceneDepthBuffer`: copy of the depth buffer drawn so far (raw depth in `.r`, 0 to 1)
 - `s_ShadowMap`, `s_ShadowAll`, `s_ShadowColor`: shadow maps, including coloured shadows from glass and water
-- Every buffer is only copied or drawn when a shader actually uses it
+- `s_SkyCube` supplies the current Sky material on six mipmapped cube faces.
+- `NearFar.xy` supplies the near and far camera distances in blocks.
 
 ## Requirements
 
@@ -23,21 +24,25 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 
 ## Screen and depth buffers
 
-Declare the samplers in the pass that needs them. The copy holds everything drawn before that pass.
+See [ScreenBuffer effects](docs/screenbuffer.md) for refraction and [SceneDepthBuffer effects](docs/scenedepthbuffer.md) for depth-based tinting. Each buffer captures on its first use per frame. Use the original viewport coordinates for both, even when the color texture is half resolution.
 
 ```glsl
 SAMPLER2D_AUTOREG(s_ScreenBuffer);
 SAMPLER2D_AUTOREG(s_SceneDepthBuffer);
 
-vec2 uv = gl_FragCoord.xy / vec2(textureSize(s_ScreenBuffer, 0));
-vec2 duv = gl_FragCoord.xy / vec2(textureSize(s_SceneDepthBuffer, 0));
+// Inside main, for a draw using the same viewport as the capture
+highp vec2 uv = (gl_FragCoord.xy - u_viewRect.xy) / u_viewRect.zw;
 vec3 screen = texture2D(s_ScreenBuffer, uv).rgb;
-float depth = texture2D(s_SceneDepthBuffer, duv).r;
+float depth = texture2D(s_SceneDepthBuffer, uv).r;
 ```
 
 - Keep the depth sampler on **Point** filtering.
 - Without the mod, the colour sampler is white and the depth sampler reads 1.0.
 - When there is no copy for a draw (a world closing, a thumbnail render), the mod binds a 1x1 white texture. `textureSize(s_ScreenBuffer, 0).x < 8` tells a material to skip its effect.
+
+### Camera depth with [NearFar](docs/nearfar.md)
+
+Declare `uniform highp vec4 NearFar;` in a material with a live `u_proj` or `u_viewProj`. The mod derives positive distances from the GLES perspective depth endpoints once per program per frame, including reversed projections. It writes near to x and far to y and zeros zw during the draw. An unusable projection leaves the material default unchanged. The example uses [0.05, 512, 0, 0]. For conventional depth d in [0,1], linear depth is `NearFar.x * NearFar.y / mix(NearFar.y, NearFar.x, d)`. Use 1-d for reversed depth. The transparent terrain example uses this for shoreline foam.
 
 ## Shadows
 
@@ -58,6 +63,29 @@ The mod redraws the world from the sun into a depth map and gives it back to mat
   - Cascade 1 (far, 64 blocks radius): 8 texels/block covering the full 64-block view distance.
 - Soft shadow edges use 4-tap PCF with smooth cascade blending and dynamic slope bias.
 - The depth format fallback and polygon-offset bias are constants at the top of `src/GlHooks.cpp`.
+
+## SkyCube
+
+Use `s_SkyCube` to reflect the sky on water, even when the reflected direction is outside the camera view. The mod renders the Sky material into six RGBA8 faces and generates mipmaps on the first eligible sky draw and every eight frames thereafter. The cube includes only what the Sky shader draws.
+
+| Uniform / sampler | Declared by | Meaning |
+| --- | --- | --- |
+| `SkyCubeResolution` (`vec4`) | Sky | `x` sets the side length of each face in pixels. Whole numbers from 8 to 1024 are supported. The default is 128. |
+| `CB_SkyFace` (`vec4`) | Sky | During capture, `x` selects the face (+X, −X, +Y, −Y, +Z, −Z), `y` gives the actual size, and `zw` gives the viewport origin. |
+| `s_SkyCube` (`samplerCube`) | Reflective materials | Samples the captured sky using a world-space direction. The example uses slot 9. |
+
+Set the first value in [SkyCubeResolution.json](example/sky/Sky/uniforms/SkyCubeResolution.json) and rebuild only Sky. Keep both uniforms active in the Sky program. Invalid sizes retain the last valid size.
+
+In the receiving material, add [SkyCube.json](example/sky/RenderChunk/buffers/SkyCube.json) and sample the cube with a reflected direction. Here, `eye` points from the camera to the surface and `normal` is the unit surface normal.
+
+```glsl
+SAMPLERCUBE_HIGHP(s_SkyCube, s_SkyCube_REG);
+
+// Inside the water branch
+highp vec3 reflected = textureCube(s_SkyCube, reflect(eye, normal)).rgb;
+```
+
+Before the first successful capture, the material keeps its original cube binding. See the [sky and water examples](example/sky/README.md) and the [SkyCube guide](docs/skycube.md) for setup and troubleshooting.
 
 ## Build
 

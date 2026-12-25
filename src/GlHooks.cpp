@@ -1,6 +1,14 @@
 #include "GlHooks.hpp"
 
+#ifndef CB_FAKE_GL
 #include <pl/memory/Hook.hpp>
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#include <type_traits>
 
 #include <algorithm>
 #include <atomic>
@@ -9,12 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <elf.h>
-#include <link.h>
 #include <string>
-#include <sys/mman.h>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -89,6 +92,7 @@ struct Gl {
     void (*DrawArrays)(GLenum, GLint, GLsizei);
     void (*DrawElementsInstanced)(GLenum, GLsizei, GLenum, const void*, GLsizei);
     void (*DrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei);
+    void (*GenerateMipmap)(GLenum);
     void (*GenTextures)(GLsizei, GLuint*);
     void (*DeleteTextures)(GLsizei, const GLuint*);
     void (*BindTexture)(GLenum, GLuint);
@@ -173,6 +177,10 @@ struct Own {
     bool failed = false;
 };
 struct Units {
+    GLint cube = -1, face = -1, resolution = -1, nearFar = -1, projection = -1;
+    mutable unsigned planeFrame = 0;
+    mutable bool measured = false, planesValid = false;
+    mutable float nearZ = 0, farZ = 0;
     GLint unit[kKinds] = {-1, -1};
     GLint shadowSampler = -1;   // texture unit of s_ShadowMap, -1 if the program has none
     GLint shadowPassLoc = -1;   // location of the "ShadowPass" uniform, -1 if the program is not a caster
@@ -220,7 +228,11 @@ struct Track {
     bool bad = false;
     Track() { std::fill(std::begin(bound2d), std::end(bound2d), -1); }
 };
+void setEnabled(GLenum cap, GLboolean on);
+#include "SkyCube.inc"
+
 struct State {
+    SkyCube sky;
     void* ctx = nullptr;
     unsigned frame = 0;
     unsigned epoch = 0;
@@ -524,6 +536,8 @@ void capture(State& st, Kind kind) {
 }
 
 struct Bind {
+    int cubeUnit = -1, prevCube = 0, nearFar = -1;
+    float previousPlanes[16]{};
     int unit[kKinds] = {-1, -1};
     GLint prevTexture[kKinds] = {0, 0};
     GLint prevActive = 0;
@@ -586,6 +600,14 @@ const Units* unitsFor(State& st, GLuint program) {
             if (loc >= 0) real.GetUniformiv(program, loc, &unit);
             return (unit >= 0 && unit < kTrackedUnits) ? unit : -1;
         };
+        u.cube = samplerUnit("s_SkyCube");
+        u.face = real.GetUniformLocation(program, "CB_SkyFace");
+        if (u.face >= 0) u.resolution = real.GetUniformLocation(program, "SkyCubeResolution");
+        u.nearFar = real.GetUniformLocation(program, "NearFar");
+        if (u.nearFar >= 0) {
+            u.projection = real.GetUniformLocation(program, "u_proj");
+            if (u.projection < 0) u.projection = real.GetUniformLocation(program, "u_viewProj");
+        }
         u.allSampler = samplerUnit("s_ShadowAll");
         u.colorSampler = samplerUnit("s_ShadowColor");
         u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
@@ -605,7 +627,21 @@ Bind bindBuffers(State& st, GLint program) {
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
-    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0) return bind;
+    if (units->projection >= 0) {
+        if (!units->measured || units->planeFrame != st.frame) {
+            float matrix[16]{};
+            real.GetUniformfv(program, units->projection, matrix);
+            units->planesValid = projectionPlanes(matrix, units->nearZ, units->farZ);
+            units->planeFrame = st.frame;
+            units->measured = true;
+        }
+        if (units->planesValid) {
+            bind.nearFar = units->nearFar;
+            real.GetUniformfv(program, bind.nearFar, bind.previousPlanes);
+            real.Uniform4f(bind.nearFar, units->nearZ, units->farZ, 0, 0);
+        }
+    }
+    if (units->cube < 0 && units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0) return bind;
 
     bool havePrevActive = false;
     for (int k = 0; k < kKinds; ++k) {
@@ -657,11 +693,24 @@ Bind bindBuffers(State& st, GLint program) {
     const bool allOk = st.sh.readValid && st.sh.allReadValid;
     bindExtra(units->allSampler, allOk ? st.sh.allTex[rd] : (st.sh.readValid ? st.sh.tex[rd] : 0), bind.allUnit, bind.prevAll);
     bindExtra(units->colorSampler, allOk ? st.sh.colorTex[rd] : 0, bind.colorUnit, bind.prevColor);
+    if (units->cube >= 0 && st.sky.valid && units->face < 0) {
+        if (!havePrevActive) bind.prevActive = bind.current = trackedActive(st);
+        bind.cubeUnit = units->cube;
+        if (bind.current != bind.cubeUnit) real.ActiveTexture(GL_TEXTURE0 + bind.cubeUnit);
+        bind.current = bind.cubeUnit;
+        real.GetIntegerv(kCubeBinding, &bind.prevCube);
+        real.BindTexture(kCube, st.sky.texture);
+    }
     return bind;
 }
 
 void unbindBuffers(const Bind& bind) {
-    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0) return;
+    if (bind.nearFar >= 0) {
+        const float* saved = bind.previousPlanes;
+        real.Uniform4f(bind.nearFar, saved[0],saved[1],saved[2],saved[3]);
+    }
+    if (bind.cubeUnit >= 0) real.BindTexture(kCube, bind.prevCube);
+    if (bind.cubeUnit < 0 && bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0) return;
     GLint current = bind.current;
     auto restoreUnit = [&](int unit, GLint previous) {
         if (unit < 0) return;
@@ -855,10 +904,14 @@ bool cullsOutsideMap(State& st, GLuint program, const Units* units, bool instanc
 //   opaque caster      ("ShadowPass")            -> opaque depth map; also the all-casters map if that one is already running this frame
 //   transparent caster ("ShadowTransparentPass") -> all-casters map only (depth test against the opaque depth copied into it)
 template <class Redraw>
-void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
+void replayDraw(const Bind& bind, bool instanced, Redraw&& redraw) {
     if (bind.program <= 0) return;
     State& st = state();
     const Units* units = unitsFor(st, static_cast<GLuint>(bind.program));
+    if (units->face >= 0 && units->cube < 0) {
+        renderSky(st.sky, st.frame, bind.program, *units, redraw);
+        return;
+    }
     const bool opaque = units->shadowPassLoc >= 0;
     const bool transparent = !opaque && units->transPassLoc >= 0;
     if (!opaque && !transparent) return;
@@ -989,6 +1042,7 @@ void onContextChanged(State& st, void* ctx) {
     st.tr.bad = bad;
     ++st.epoch;
     st.sh = Shadow{};
+    st.sky = SkyCube{};
     for (int k = 0; k < kKinds; ++k) {
         st.own[k] = Own{};
         st.fallback[k] = 0;
@@ -1041,25 +1095,25 @@ Bind onDraw() {
 void drawElementsDetour(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     const Bind bind = onDraw();
     resolve(kDrawElements, real.DrawElements)(mode, count, type, indices);
-    if (count > 0) castShadow(bind, false, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
+    if (count > 0) replayDraw(bind, false, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
     unbindBuffers(bind);
 }
 void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
     const Bind bind = onDraw();
     resolve(kDrawArrays, real.DrawArrays)(mode, first, count);
-    if (count > 0) castShadow(bind, false, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
+    if (count > 0) replayDraw(bind, false, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
     unbindBuffers(bind);
 }
 void drawElementsInstancedDetour(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instances) {
     const Bind bind = onDraw();
     resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances);
-    if (count > 0 && instances > 0) castShadow(bind, true, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
+    if (count > 0 && instances > 0) replayDraw(bind, true, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
     unbindBuffers(bind);
 }
 void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
     const Bind bind = onDraw();
     resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances);
-    if (count > 0 && instances > 0) castShadow(bind, true, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
+    if (count > 0 && instances > 0) replayDraw(bind, true, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
     unbindBuffers(bind);
 }
 
@@ -1174,6 +1228,9 @@ unsigned eglSwapBuffersDetour(void* display, void* surface) {
     return original ? original(display, surface) : 0;
 }
 
+#ifdef CB_FAKE_GL
+} // namespace
+#else
 struct HookName {
     const char* name;
     void* detour;
@@ -1369,7 +1426,7 @@ bool installGlHooks() {
     };
 #define LOAD(n) load(real.n, "gl" #n)
     LOAD(BindFramebuffer); LOAD(FramebufferTexture2D); LOAD(DrawElements); LOAD(DrawArrays); LOAD(DrawElementsInstanced); LOAD(DrawArraysInstanced);
-    LOAD(GenTextures); LOAD(DeleteTextures); LOAD(BindTexture); LOAD(TexParameteri); LOAD(TexStorage2D); LOAD(ActiveTexture);
+    LOAD(GenerateMipmap); LOAD(GenTextures); LOAD(DeleteTextures); LOAD(BindTexture); LOAD(TexParameteri); LOAD(TexStorage2D); LOAD(ActiveTexture);
     LOAD(GenFramebuffers); LOAD(BlitFramebuffer); LOAD(CheckFramebufferStatus); LOAD(GetUniformLocation); LOAD(GetUniformiv); LOAD(GetUniformfv);
     LOAD(GetIntegerv); LOAD(IsEnabled); LOAD(Enable); LOAD(Disable); LOAD(GetError);
     LOAD(GetTexLevelParameteriv); LOAD(GetRenderbufferParameteriv); LOAD(BindRenderbuffer); LOAD(GetFramebufferAttachmentParameteriv);
@@ -1446,5 +1503,6 @@ void removeGlHooks() {
 }
 
 bool glHooksActive() { return gActive.load(); }
+#endif
 
 }
