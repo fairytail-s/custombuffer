@@ -1,4 +1,7 @@
 $input v_texcoord0, v_color0, v_fog, v_lightmapUV, v_rel
+#ifdef TRANSPARENT
+    $input v_localXZ, v_sourceAlpha
+#endif
 
 #include <bgfx_shader.sh>
 
@@ -12,6 +15,7 @@ $input v_texcoord0, v_color0, v_fog, v_lightmapUV, v_rel
 #endif
 
 #ifdef TRANSPARENT
+  #include <utils/watersurface.glsl>
   #include <utils/skywater.glsl>
 #endif
 
@@ -38,16 +42,18 @@ void main() {
       diffuse *= color;
     #endif
 
-    diffuse.rgb *= texture2D(s_LightMapTexture, v_lightmapUV).xyz;
+    vec3 waterLight = texture2D(s_LightMapTexture, v_lightmapUV).xyz;
+    diffuse.rgb *= waterLight;
 
+    // The scene copy already includes fog. Fog the base before compositing it.
+    diffuse.rgb = mix(diffuse.rgb, v_fog.rgb, v_fog.a);
     #ifdef TRANSPARENT
       highp vec3 normal = faceNormal(v_rel);
       // Approximate water with horizontal translucent surfaces.
-      if (normal.y > 0.9 && v_color0.a < 0.95) {
-        diffuse.rgb = shadeWater(diffuse.rgb, normalize(v_rel), normal);
+      if (normal.y > 0.9 && v_sourceAlpha < 0.95) {
+        diffuse = shadeWater(diffuse, normalize(v_rel), waterNormal(normal), waterLight);
       }
     #endif
-    diffuse.rgb = mix(diffuse.rgb, v_fog.rgb, v_fog.a);
     gl_FragColor = diffuse;
   #else
     gl_FragColor = vec4_splat(0.0);

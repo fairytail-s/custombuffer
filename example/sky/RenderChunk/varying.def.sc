@@ -13,3 +13,5 @@ vec2 v_lightmapUV : TEXCOORD1;
 centroid vec2 v_texcoord0  : TEXCOORD0;
 
 vec3 v_rel : TEXCOORD2;   // camera-relative position, for the face normal in the fragment shader
+highp vec2 v_localXZ : TEXCOORD8;
+float v_sourceAlpha : TEXCOORD9;

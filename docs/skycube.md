@@ -36,7 +36,11 @@ The mod reads the value from the active Sky program at capture time. An invalid 
 
 The mod replays the Sky draw for all six faces, generates mipmaps, and restores the original draw state. It captures on the first eligible Sky draw and refreshes on the next eligible draw after at least eight frames.
 
-Keep both `SkyCubeResolution` and [CB_SkyFace](../example/shadow/Sky/uniforms/CB_SkyFace.json) active in the linked Sky program. A compiler can remove a uniform that never affects the output. The example vertex shader uses the requested side length to scale the cube quad's clip coordinates while preserving its screen coverage.
+Keep [CB_SkyFace](../example/shadow/Sky/uniforms/CB_SkyFace.json) active in each contributing program. The visible draw keeps Minecraft’s original uniforms. Use a zero face size or negative face index for the camera. Only the offscreen draws change `CB_SkyFace`, and the mod restores all four components after capture. The first layer determines the size for the frame. Programs without `SkyCubeResolution` can lead a capture at 64 pixels per side. The Android example requests 128.
+
+Only the first layer clears the faces. Subsequent layers start from the previous complete image and use their own blending. After each six-face pass the mod generates mipmaps and swaps the finished cube into the sampling slot. A failed update leaves the previous complete image available.
+
+`SkyCubeResolution` must be active to override the default. A compiler can remove a uniform that never affects the output. The example vertex shader uses the requested side length to scale the cube quad's clip coordinates while preserving its screen coverage.
 
 | Component | Value during capture |
 | --- | --- |
@@ -50,6 +54,22 @@ In the example, the normal camera pass has a zero face size. Check the size as w
 bool cubePass = CB_SkyFace.x >= 0.0 && CB_SkyFace.y > 0.5;
 vec3 ray = cubePass ? cubeDirection(v_faceUV, CB_SkyFace.x) : v_worldPos;
 gl_FragColor = vec4(skyGradient(normalize(ray), GameTimeOfDay.x), 1.0);
+```
+
+### Give reflections their own sky color
+
+You can write the cubemap color directly to `gl_FragColor` inside `SKY_CUBE_PASS` and then use `return;` to skip the rest of `main()`. This example uses a simple gradient for reflections and keeps the time-of-day sky for the camera.
+
+```glsl
+void main() {
+    if (SKY_CUBE_PASS) {
+        vec3 dir = normalize(cubeDirection(v_faceUV, CB_SkyFace.x));
+        vec3 color = mix(vec3(0.8, 0.9, 1.0), vec3(0.2, 0.4, 0.8), max(dir.y, 0.0));
+        gl_FragColor = vec4(color, 1.0);
+        return;
+    }
+    gl_FragColor = vec4(skyGradient(normalize(v_worldPos), GameTimeOfDay.x), 1.0);
+}
 ```
 
 > [!IMPORTANT]
