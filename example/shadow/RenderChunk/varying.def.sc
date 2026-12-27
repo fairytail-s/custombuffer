@@ -15,3 +15,5 @@ centroid vec2 v_texcoord0  : TEXCOORD0;
 vec4 v_shadow : TEXCOORD4;
 vec3 v_rel : TEXCOORD2;   // camera-relative position, for the face normal in the fragment shader
 vec3 v_sun : TEXCOORD3;   // direction to the sun (or moon)
+highp vec2 v_localXZ : TEXCOORD8;
+float v_sourceAlpha : TEXCOORD9;

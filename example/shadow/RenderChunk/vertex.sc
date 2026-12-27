@@ -3,6 +3,9 @@ $input a_color0, a_position, a_texcoord0, a_texcoord1
     $input i_data1, i_data2, i_data3
 #endif
 $output v_color0, v_fog, v_texcoord0, v_lightmapUV, v_shadow, v_rel, v_sun
+#ifdef TRANSPARENT
+    $output v_localXZ, v_sourceAlpha
+#endif
 
 #include <bgfx_shader.sh>
 #include <MinecraftRenderer.Materials/FogUtil.dragonh>
@@ -37,6 +40,8 @@ void main() {
   float camDis = length(modelCamPos);
 
   #ifdef TRANSPARENT
+    v_localXZ = a_position.xz;
+    v_sourceAlpha = color.a;
     if (a_color0.a < 0.95) {
       color.a = mix(a_color0.a, 1.0, clamp((camDis / FogAndDistanceControl.w), 0.0, 1.0));
     };

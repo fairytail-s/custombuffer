@@ -16,6 +16,7 @@ vec3 cubeDirection(vec2 p, float face) {
 #include <utils/skygradient.glsl>
 
 void main() {
+    // For a separate reflection color, set gl_FragColor inside if (SKY_CUBE_PASS) and return early.
     vec3 ray = SKY_CUBE_PASS ? cubeDirection(v_faceUV, CB_SkyFace.x) : v_worldPos;
     gl_FragColor = vec4(skyGradient(normalize(ray), GameTimeOfDay.x), 1.0);
 }

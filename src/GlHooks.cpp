@@ -85,7 +85,20 @@ constexpr unsigned kRevalidateFrames = 60;
 constexpr unsigned kVerifyMask = 1023;
 constexpr GLenum GL_ATTACHMENT_RED_SIZE = 0x8212, GL_ATTACHMENT_ALPHA_SIZE = 0x8215;
 
+constexpr GLenum kTextureMS = 0x9100, kBindingMS = 0x9104;
 struct Gl {
+    GLuint (*CreateShader)(GLenum);
+    void (*ShaderSource)(GLuint, GLsizei, const char* const*, const GLint*);
+    void (*CompileShader)(GLuint);
+    void (*DeleteShader)(GLuint);
+    GLuint (*CreateProgram)();
+    void (*AttachShader)(GLuint, GLuint);
+    void (*GetProgramiv)(GLuint, GLenum, GLint*);
+    void (*Uniform1i)(GLint, GLint);
+    void (*BindSampler)(GLuint, GLuint);
+    void (*TexStorage2DMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean);
+    void (*CopyImageSubData)(GLuint, GLenum, GLint, GLint, GLint, GLint,
+                             GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
     void (*BindFramebuffer)(GLenum, GLuint);
     void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
     void (*DrawElements)(GLenum, GLsizei, GLenum, const void*);
@@ -176,7 +189,17 @@ struct Own {
     bool valid = false;
     bool failed = false;
 };
+// GLES can link a shared program on a compiler thread. A collision only
+// causes an extra lookup, and the render thread never locks a shared map.
+std::atomic<unsigned> programChanges[1024]{};
+std::atomic<unsigned>& programVersion(GLuint program) {
+    return programChanges[program % std::size(programChanges)];
+}
+
 struct Units {
+    unsigned version = 0, scannedFrame = 0, retryAfter = 0;
+    unsigned bindingFrame = 0;
+    GLint samplerLocations[kKinds + 4] = {-1,-1,-1,-1,-1,-1};
     GLint cube = -1, face = -1, resolution = -1, nearFar = -1, projection = -1;
     mutable unsigned planeFrame = 0;
     mutable bool measured = false, planesValid = false;
@@ -213,7 +236,15 @@ struct Shadow {
     bool allCreated = false, allFailed = false, allReadValid = false;
     unsigned allFrame = 0xFFFFFFFFu;    // frame in which the all-casters map was started (depth copied, colour cleared)
 };
+struct DepthResolve {
+    GLuint program = 0, scratch = 0;
+    GLint source = -1, params = -1;
+    int width = 0, height = 0, samples = 0;
+    GLenum format = 0;
+    bool failed = false;
+};
 struct Probe {
+    Attach attachment;
     bool known = false, ok = false;
     GLuint fbo = 0;
     void* surface = nullptr;
@@ -225,6 +256,7 @@ struct Track {
     GLint program = -1;
     GLint active = -1;
     GLint bound2d[kTrackedUnits];
+    GLint cubeUnit = -1, cubeTexture = 0;
     bool bad = false;
     Track() { std::fill(std::begin(bound2d), std::end(bound2d), -1); }
 };
@@ -233,6 +265,7 @@ void setEnabled(GLenum cap, GLboolean on);
 
 struct State {
     SkyCube sky;
+    DepthResolve depthResolve;
     void* ctx = nullptr;
     unsigned frame = 0;
     unsigned epoch = 0;
@@ -240,13 +273,13 @@ struct State {
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    unsigned failedFrames[kKinds] = {}, retries[kKinds] = {};
+    unsigned failedFrames[kKinds] = {};
     std::unordered_map<GLuint, Units> unitsOf;
     Own own[kKinds];
     Shadow sh;
     GLuint fallback[kKinds] = {0, 0};
     GLuint lastProgram = 0;
-    const Units* lastUnits = nullptr;
+    Units* lastUnits = nullptr;
 };
 State& state() {
     static thread_local State s;
@@ -259,10 +292,20 @@ bool queryAttachment(const Attach& a, int& w, int& h, GLenum& format, int& sampl
     GLint iw = 0, ih = 0, fmt = 0, ms = 0;
     if (a.texture) {
         real.ActiveTexture(GL_TEXTURE0 + kScratchUnit);
-        real.BindTexture(GL_TEXTURE_2D, a.object);
-        real.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &iw);
-        real.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &ih);
-        real.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &fmt);
+        real.GetIntegerv(GL_SAMPLES, &ms);
+        GLenum target = GL_TEXTURE_2D;
+        GLint previous = 0;
+        if (ms > 0) {
+            real.GetIntegerv(kBindingMS, &previous);
+            real.BindTexture(kTextureMS, a.object);
+            if (real.GetError() == 0) target = kTextureMS;
+            else ms = 0; // EXT_multisampled_render_to_texture uses ordinary 2D storage
+        }
+        if (target == GL_TEXTURE_2D) real.BindTexture(target, a.object);
+        real.GetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH, &iw);
+        real.GetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &ih);
+        real.GetTexLevelParameteriv(target, 0, GL_TEXTURE_INTERNAL_FORMAT, &fmt);
+        if (target == kTextureMS) real.BindTexture(target, previous);
     } else {
         real.BindRenderbuffer(GL_RENDERBUFFER, a.object);
         real.GetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &iw);
@@ -361,6 +404,8 @@ bool ensureTexture(Own& own, Kind kind, int w, int h, GLenum format) {
     }
     const GLenum status = real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
     if (status != GL_FRAMEBUFFER_COMPLETE) {
+        real.DeleteTextures(1, &own.tex);
+        own.tex = 0;
         return false;
     }
     own.width = w;
@@ -395,30 +440,19 @@ GLuint fallbackTexture(State& st, Kind kind) {
     return tex;
 }
 
-void skip(State& st, Kind kind) {
-    st.own[kind].valid = false;
-}
+#include "DepthResolve.inc"
 
-void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, int vy, int vw, int vh, int w, int h, GLenum format,
-                   int samples, bool known) {
-    Own& own = st.own[kind];
-    if (real.GetError() != 0) known = false;
+void finishCapture(State& st, Kind kind, const Saved& saved) {
+    const Probe& pr = st.probe[kind];
+    const GLuint sceneFbo = saved.drawFbo;
+    int vx = saved.viewport[0], vy = saved.viewport[1], vw = saved.viewport[2], vh = saved.viewport[3];
     if (vx < 0) { vw += vx; vx = 0; }
     if (vy < 0) { vh += vy; vy = 0; }
-    vw = std::min(vw, w - vx);
-    vh = std::min(vh, h - vy);
-
-    if (!known) {
-        restore(saved);
-        skip(st, kind);
-        return;
-    }
-    const bool formatOk = kind == kDepth ? depthFormatOk(format) : screenFormatOk(format);
-    if (!formatOk || vw < 16 || vh < 16) {
-        restore(saved);
-        skip(st, kind);
-        return;
-    }
+    vw = std::min(vw, pr.width - vx);
+    vh = std::min(vh, pr.height - vy);
+    if (vw < 16 || vh < 16) return;
+    Own& own = st.own[kind];
+    const int samples = pr.samples;
     int dw = vw, dh = vh;
     GLint filter = GL_NEAREST;
     if (kind == kScreen && samples == 0) {
@@ -426,15 +460,11 @@ void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, 
         dh = (vh + 1) / 2;
         filter = GL_LINEAR;
     }
-    if (!ensureTexture(own, kind, dw, dh, format)) {
-        restore(saved);
+    if (!ensureTexture(own, kind, dw, dh, pr.format)) {
         own.failed = true;
         return;
     }
 
-    real.Disable(GL_SCISSOR_TEST);
-    real.Disable(GL_RASTERIZER_DISCARD);
-    real.BindFramebuffer(GL_READ_FRAMEBUFFER, sceneFbo);
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, own.fbo);
     GLint prevRead = static_cast<GLint>(GL_COLOR_ATTACHMENT0_ENUM);
     bool forcedRead = false;
@@ -445,13 +475,14 @@ void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, 
             forcedRead = true;
         }
     }
-    real.BlitFramebuffer(vx, vy, vx + vw, vy + vh, 0, 0, dw, dh, kind == kDepth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT, static_cast<GLenum>(filter));
+    const bool resolved = kind == kDepth && samples > 0 &&
+        resolveNearestDepth(st.depthResolve, st.probe[kDepth], vx, vy, vw, vh);
+    if (!resolved)
+        real.BlitFramebuffer(vx, vy, vx + vw, vy + vh, 0, 0, dw, dh,
+                             kind == kDepth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT, filter);
     if (forcedRead) real.ReadBuffer(static_cast<GLenum>(prevRead));
-    restore(saved);
-
-    const GLenum error = real.GetError();
-    while (real.GetError() != 0) {}
-    if (error != 0) {
+    if (real.GetError() != 0) {
+        while (real.GetError() != 0) {}
         own.failed = true;
         return;
     }
@@ -480,6 +511,7 @@ bool measureScene(State& st, Kind kind, GLuint fbo, void* surface, Probe& pr) {
     } else {
         Attach attach;
         if (!currentAttachment(kind == kDepth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, attach)) return false;
+        pr.attachment = attach;
         if (!queryAttachment(attach, w, h, format, samples)) return false;
         if (real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
     }
@@ -496,7 +528,7 @@ bool measureScene(State& st, Kind kind, GLuint fbo, void* surface, Probe& pr) {
     pr.height = h;
     pr.samples = samples;
     pr.format = format;
-    if (kind == kDepth && samples != 0) return false;
+
     (void)st;
     return kind == kDepth ? depthFormatOk(format) : screenFormatOk(format);
 }
@@ -515,27 +547,39 @@ bool probeScene(State& st, Kind kind, GLuint fbo, void* surface) {
     return pr.ok;
 }
 
-void capture(State& st, Kind kind) {
-    st.own[kind].valid = false;
-    while (real.GetError() != 0) {}
-
+// Probe both attachments before changing the draw FBO. A water pass
+// requesting both textures only needs one state snapshot and restore.
+void captureRequested(State& st, const Units& units) {
+    bool ready[kKinds]{};
     Saved saved{};
-    save(saved);
-    const GLuint sceneFbo = static_cast<GLuint>(saved.drawFbo);
+    bool started = false;
     void* surface = nullptr;
-    if (sceneFbo == 0) surface = gGetCurrentSurface ? gGetCurrentSurface(kEglDraw) : reinterpret_cast<void*>(1);
-
-    const int vx = saved.viewport[0], vy = saved.viewport[1], vw = saved.viewport[2], vh = saved.viewport[3];
-    if (!probeScene(st, kind, sceneFbo, surface)) {
-        restore(saved);
-        skip(st, kind);
-        return;
+    for (int k = 0; k < kKinds; ++k) {
+        if (units.unit[k] < 0 || st.copyFrame[k] == st.frame || st.own[k].failed) continue;
+        if (!started) {
+            while (real.GetError() != 0) {}
+            save(saved);
+            if (!saved.drawFbo)
+                surface = gGetCurrentSurface ? gGetCurrentSurface(kEglDraw) : reinterpret_cast<void*>(1);
+            started = true;
+        }
+        st.copyFrame[k] = st.frame;
+        st.own[k].valid = false;
+        ready[k] = probeScene(st, static_cast<Kind>(k), saved.drawFbo, surface);
     }
-    const Probe& pr = st.probe[kind];
-    finishCapture(st, kind, saved, sceneFbo, vx, vy, vw, vh, pr.width, pr.height, pr.format, pr.samples, true);
+    if (!started) return;
+    if (ready[kScreen] || ready[kDepth]) {
+        if (saved.scissor) real.Disable(GL_SCISSOR_TEST);
+        if (saved.discard) real.Disable(GL_RASTERIZER_DISCARD);
+        real.BindFramebuffer(GL_READ_FRAMEBUFFER, saved.drawFbo);
+        for (int k = 0; k < kKinds; ++k)
+            if (ready[k]) finishCapture(st, static_cast<Kind>(k), saved);
+    }
+    restore(saved);
 }
 
 struct Bind {
+    const Units* replay = nullptr;
     int cubeUnit = -1, prevCube = 0, nearFar = -1;
     float previousPlanes[16]{};
     int unit[kKinds] = {-1, -1};
@@ -549,14 +593,21 @@ struct Bind {
     GLint program = 0;
 };
 
-GLint lookupUnit(GLuint program, Kind kind) {
-    GLint unit = -1;
-    const GLint loc = real.GetUniformLocation(program, kSamplerName[kind]);
-    if (loc >= 0) {
-        real.GetUniformiv(program, loc, &unit);
-        if (unit < 0 || unit >= kTrackedUnits) unit = -1;
+// A reused GLES program can be assigned different units on a pack switch.
+// Query active samplers once per frame, never for untagged programs.
+void refreshBindings(GLuint program, Units& u, unsigned frame) {
+    if (u.bindingFrame == frame) return;
+    u.bindingFrame = frame;
+    GLint* slots[] = {&u.unit[kScreen], &u.unit[kDepth], &u.cube,
+                      &u.shadowSampler, &u.allSampler, &u.colorSampler};
+    for (size_t i = 0; i < std::size(slots); ++i) {
+        if (u.samplerLocations[i] < 0) continue;
+        // A missed relink can replace the old location with a matrix.
+        GLint value[16] = {-1};
+        real.GetUniformiv(program, u.samplerLocations[i], value);
+        const GLint unit = value[0];
+        *slots[i] = unit >= 0 && unit < kTrackedUnits ? unit : -1;
     }
-    return unit;
 }
 
 GLint trackedActive(State& st) {
@@ -568,39 +619,38 @@ GLint trackedActive(State& st) {
     return unit;
 }
 
+// Called after switching to the requested unit.
 GLint trackedTexture(State& st, GLint unit) {
     if (!st.tr.bad && st.tr.bound2d[unit] >= 0) return st.tr.bound2d[unit];
-    const GLint active = trackedActive(st);
-    real.ActiveTexture(GL_TEXTURE0 + unit);
     GLint v = 0;
     real.GetIntegerv(GL_TEXTURE_BINDING_2D, &v);
-    real.ActiveTexture(GL_TEXTURE0 + active);
     if (!st.tr.bad) st.tr.bound2d[unit] = v;
     return v;
 }
 
 const Units* unitsFor(State& st, GLuint program) {
-    if (st.lastUnits && st.lastProgram == program) return st.lastUnits;
-    auto known = st.unitsOf.find(program);
-    if (known == st.unitsOf.end()) {
+    Units* cached = st.lastUnits;
+    if (!cached || st.lastProgram != program) {
+        cached = &st.unitsOf.try_emplace(program).first->second;
+        st.lastProgram = program;
+        st.lastUnits = cached;
+    }
+    const unsigned version = programVersion(program).load(std::memory_order_acquire);
+    const bool changed = version != cached->version;
+    if (changed || st.frame - cached->scannedFrame >= cached->retryAfter) {
         Units u;
-        for (int k = 0; k < kKinds; ++k) u.unit[k] = lookupUnit(program, static_cast<Kind>(k));
+        u.version = version;
+        u.scannedFrame = st.frame;
+        // Retry early during load, then distribute recurring scans over frames.
+        const unsigned limit = kRevalidateFrames - program % 13;
+        u.retryAfter = changed || !cached->retryAfter ? 8u : std::min(limit, cached->retryAfter * 2);
+        constexpr const char* names[] = {kSamplerName[kScreen], kSamplerName[kDepth], "s_SkyCube",
+                                         "s_ShadowMap", "s_ShadowAll", "s_ShadowColor"};
+        for (size_t i = 0; i < std::size(names); ++i)
+            u.samplerLocations[i] = real.GetUniformLocation(program, names[i]);
+        u.bindingFrame = st.frame - 1;
         u.shadowPassLoc = real.GetUniformLocation(program, "ShadowPass");
-        u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
-        const GLint sloc = real.GetUniformLocation(program, "s_ShadowMap");
-        if (sloc >= 0) {
-            GLint unit = -1;
-            real.GetUniformiv(program, sloc, &unit);
-            if (unit >= 0 && unit < kTrackedUnits) u.shadowSampler = unit;
-        }
         u.transPassLoc = real.GetUniformLocation(program, "ShadowTransparentPass");
-        auto samplerUnit = [&](const char* name) {
-            const GLint loc = real.GetUniformLocation(program, name);
-            GLint unit = -1;
-            if (loc >= 0) real.GetUniformiv(program, loc, &unit);
-            return (unit >= 0 && unit < kTrackedUnits) ? unit : -1;
-        };
-        u.cube = samplerUnit("s_SkyCube");
         u.face = real.GetUniformLocation(program, "CB_SkyFace");
         if (u.face >= 0) u.resolution = real.GetUniformLocation(program, "SkyCubeResolution");
         u.nearFar = real.GetUniformLocation(program, "NearFar");
@@ -608,18 +658,21 @@ const Units* unitsFor(State& st, GLuint program) {
             u.projection = real.GetUniformLocation(program, "u_proj");
             if (u.projection < 0) u.projection = real.GetUniformLocation(program, "u_viewProj");
         }
-        u.allSampler = samplerUnit("s_ShadowAll");
-        u.colorSampler = samplerUnit("s_ShadowColor");
-        u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
-        u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
-        u.modelLoc = real.GetUniformLocation(program, "u_model");
-        if (u.modelLoc < 0) u.modelLoc = real.GetUniformLocation(program, "u_model[0]");
-        if (u.cullLoc < 0 || u.timeLoc < 0) u.modelLoc = -1;   // not a culling program: never query the model matrix
-        known = st.unitsOf.emplace(program, u).first;
+        if (u.shadowPassLoc >= 0 || u.transPassLoc >= 0) {
+            u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
+            u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
+            if (u.cullLoc >= 0) u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
+            if (u.timeLoc >= 0) {
+                u.modelLoc = real.GetUniformLocation(program, "u_model");
+                if (u.modelLoc < 0) u.modelLoc = real.GetUniformLocation(program, "u_model[0]");
+            }
+        }
+        if (cached->face >= 0 && (changed || u.face != cached->face || u.resolution != cached->resolution))
+            st.sky.invalidate();
+        *cached = u;
     }
-    st.lastProgram = program;
-    st.lastUnits = &known->second;
-    return st.lastUnits;
+    refreshBindings(program, *cached, st.frame);
+    return cached;
 }
 
 Bind bindBuffers(State& st, GLint program) {
@@ -627,6 +680,12 @@ Bind bindBuffers(State& st, GLint program) {
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
+    // Submit the visible sky with Minecraft's original uniforms and bindings.
+    if (units->face >= 0 && units->cube < 0) {
+        bind.replay = units;
+        return bind;
+    }
+    if (units->shadowPassLoc >= 0 || units->transPassLoc >= 0) bind.replay = units;
     if (units->projection >= 0) {
         if (!units->measured || units->planeFrame != st.frame) {
             float matrix[16]{};
@@ -643,16 +702,13 @@ Bind bindBuffers(State& st, GLint program) {
     }
     if (units->cube < 0 && units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0) return bind;
 
+    if (units->unit[kScreen] >= 0 || units->unit[kDepth] >= 0) captureRequested(st, *units);
     bool havePrevActive = false;
     for (int k = 0; k < kKinds; ++k) {
         const GLint unit = units->unit[k];
         Own& own = st.own[k];
         if (unit < 0) continue;
 
-        if (!own.failed && st.copyFrame[k] != st.frame) {
-            st.copyFrame[k] = st.frame;
-            capture(st, static_cast<Kind>(k));
-        }
         const GLuint source = (!own.failed && own.valid && own.tex) ? own.tex : fallbackTexture(st, static_cast<Kind>(k));
         if (!source) continue;
 
@@ -660,11 +716,11 @@ Bind bindBuffers(State& st, GLint program) {
             bind.prevActive = bind.current = trackedActive(st);
             havePrevActive = true;
         }
-        bind.prevTexture[k] = trackedTexture(st, unit);
         if (bind.current != unit) {
             real.ActiveTexture(GL_TEXTURE0 + unit);
             bind.current = unit;
         }
+        bind.prevTexture[k] = trackedTexture(st, unit);
         real.BindTexture(GL_TEXTURE_2D, source);
         bind.unit[k] = unit;
     }
@@ -678,11 +734,11 @@ Bind bindBuffers(State& st, GLint program) {
             bind.prevActive = bind.current = trackedActive(st);
             havePrevActive = true;
         }
-        prevOut = trackedTexture(st, unit);
         if (bind.current != unit) {
             real.ActiveTexture(GL_TEXTURE0 + unit);
             bind.current = unit;
         }
+        prevOut = trackedTexture(st, unit);
         real.BindTexture(GL_TEXTURE_2D, source);
         unitOut = unit;
     };
@@ -698,7 +754,13 @@ Bind bindBuffers(State& st, GLint program) {
         bind.cubeUnit = units->cube;
         if (bind.current != bind.cubeUnit) real.ActiveTexture(GL_TEXTURE0 + bind.cubeUnit);
         bind.current = bind.cubeUnit;
-        real.GetIntegerv(kCubeBinding, &bind.prevCube);
+        if (!st.tr.bad && st.tr.cubeUnit == bind.cubeUnit) {
+            bind.prevCube = st.tr.cubeTexture;
+        } else {
+            real.GetIntegerv(kCubeBinding, &bind.prevCube);
+            st.tr.cubeUnit = bind.cubeUnit;
+            st.tr.cubeTexture = bind.prevCube;
+        }
         real.BindTexture(kCube, st.sky.texture);
     }
     return bind;
@@ -756,7 +818,7 @@ void releaseShadow(State& st) {
 
 // Resolution and depth format requested by the material (ShadowRes.x / .y), read at most once per frame.
 void wantedShadowRes(GLuint program, const Units* units, int& size, GLenum& format) {
-    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // x = size, y = depth bits
+    float v[16]{};   // x = size, y = depth bits
     if (units->shadowResLoc >= 0 && real.GetUniformfv) real.GetUniformfv(program, units->shadowResLoc, v);
     size = kShadowSize;   // unset / zero: default
     if (v[0] >= 1.0f) size = std::clamp(static_cast<int>(v[0] + 0.5f), kShadowSizeMin, kShadowSizeMax);
@@ -864,7 +926,7 @@ bool cullsOutsideMap(State& st, GLuint program, const Units* units, bool instanc
     Units::Cull& c = units->cull;
     if (c.frame != st.frame) {
         c.frame = st.frame;
-        float p[4] = {0.0f, 0.0f, 0.0f, 0.0f}, t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float p[16]{}, t[16]{};
         real.GetUniformfv(program, units->cullLoc, p);
         real.GetUniformfv(program, units->timeLoc, t);
         c.on = p[2] > 0.5f && p[0] > 1.0f;
@@ -905,9 +967,9 @@ bool cullsOutsideMap(State& st, GLuint program, const Units* units, bool instanc
 //   transparent caster ("ShadowTransparentPass") -> all-casters map only (depth test against the opaque depth copied into it)
 template <class Redraw>
 void replayDraw(const Bind& bind, bool instanced, Redraw&& redraw) {
-    if (bind.program <= 0) return;
+    const Units* units = bind.replay;
+    if (!units) return;
     State& st = state();
-    const Units* units = unitsFor(st, static_cast<GLuint>(bind.program));
     if (units->face >= 0 && units->cube < 0) {
         renderSky(st.sky, st.frame, bind.program, *units, redraw);
         return;
@@ -944,16 +1006,17 @@ void replayDraw(const Bind& bind, bool instanced, Redraw&& redraw) {
     const bool colour = transparent || (opaque && sh.allCreated && sh.allFrame == st.frame);
     GLboolean blend = 0, colorMask[4] = {1, 1, 1, 1};
     float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool clearAll = transparent && sh.allFrame != st.frame;
     if (colour) {
         blend = real.IsEnabled(GL_BLEND);
         real.GetBooleanv(GL_COLOR_WRITEMASK, colorMask);
-        real.GetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
+        if (clearAll) real.GetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
     }
 
     // Only change what differs from the game's state (during chunk draws that is usually just the viewport,
     // the depth function and polygon offset); the same checks are used to restore it afterwards.
-    const bool sameViewport = viewport[0] == 0 && viewport[1] == 0 && viewport[2] == sh.size && viewport[3] == sh.size;
-    if (!sameViewport) real.Viewport(0, 0, sh.size, sh.size);
+    const bool sameViewport = viewport[0] == 2 * sh.size && viewport[1] == 0 && viewport[2] == sh.size && viewport[3] == sh.size;
+    // drawCascade sets the viewport for every tile, including tile zero.
     if (scissor) real.Disable(GL_SCISSOR_TEST);
     if (discard) real.Disable(GL_RASTERIZER_DISCARD);
     if (!depthTest) real.Enable(GL_DEPTH_TEST);
@@ -980,14 +1043,15 @@ void replayDraw(const Bind& bind, bool instanced, Redraw&& redraw) {
 
     auto drawAll = [&](GLint passLoc) {
         real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, sh.allFbo[sh.write]);
-        real.Disable(GL_BLEND);
-        real.ColorMask(1, 1, 1, 1);
+        if (blend) real.Disable(GL_BLEND);
         drawCascade(0, passLoc);
         drawCascade(1, passLoc);
         drawCascade(2, passLoc);
         real.Uniform4f(passLoc, 0.0f, 0.0f, 0.0f, 0.0f);
     };
 
+    const bool changeMask = colour && !(colorMask[0] && colorMask[1] && colorMask[2] && colorMask[3]);
+    if (changeMask) real.ColorMask(1, 1, 1, 1);
     if (opaque) {
         real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, sh.fbo[sh.write]);
         drawCascade(0, units->shadowPassLoc);
@@ -1004,7 +1068,6 @@ void replayDraw(const Bind& bind, bool instanced, Redraw&& redraw) {
             real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, sh.allFbo[sh.write]);
             real.BlitFramebuffer(0, 0, sh.size * 3, sh.size, 0, 0, sh.size * 3, sh.size, GL_DEPTH_BUFFER_BIT, static_cast<GLenum>(GL_NEAREST));
             real.BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(readFbo));
-            real.ColorMask(1, 1, 1, 1);
             real.ClearColor(1.0f, 1.0f, 1.0f, 0.0f);
             real.Clear(GL_COLOR_BUFFER_BIT);
         }
@@ -1012,9 +1075,9 @@ void replayDraw(const Bind& bind, bool instanced, Redraw&& redraw) {
     }
 
     if (colour) {
-        real.ColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
-        real.ClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
-        setEnabled(GL_BLEND, blend);
+        if (changeMask) real.ColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+        if (clearAll) real.ClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+        if (blend) real.Enable(GL_BLEND);
     }
     if (!polyOffset) real.Disable(GL_POLYGON_OFFSET_FILL);
     if (!depthMask) real.DepthMask(0);
@@ -1026,7 +1089,7 @@ void replayDraw(const Bind& bind, bool instanced, Redraw&& redraw) {
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
     // Our calls were validated when the maps were created; draining the error queue after every single draw is a
     // driver round trip, so only do it for the first draws (keeps a one-off error from reaching the game's own checks).
-    if (sh.castsSinceCreate < 240) {
+    if (sh.castsSinceCreate < 2) {
         ++sh.castsSinceCreate;
         while (real.GetError() != 0) {}
     }
@@ -1043,12 +1106,13 @@ void onContextChanged(State& st, void* ctx) {
     ++st.epoch;
     st.sh = Shadow{};
     st.sky = SkyCube{};
+    st.depthResolve = DepthResolve{};
     for (int k = 0; k < kKinds; ++k) {
         st.own[k] = Own{};
         st.fallback[k] = 0;
         st.probe[k] = Probe{};
         st.copyFrame[k] = 0xFFFFFFFFu;
-        st.failedFrames[k] = st.retries[k] = 0;
+        st.failedFrames[k] = 0;
     }
 }
 
@@ -1069,6 +1133,7 @@ void verifyTracking(State& st) {
     else if (t.active >= 0 && t.active < kTrackedUnits && t.bound2d[t.active] >= 0 &&
              (real.GetIntegerv(GL_TEXTURE_BINDING_2D, &v), v != t.bound2d[t.active])) wrong = "texture";
     if (wrong) {
+        st.sky.invalidate();
         t = Track{};
         t.bad = true;
         st.unitsOf.clear();
@@ -1126,14 +1191,21 @@ void activeTextureDetour(GLenum texture) {
     if (auto f = resolve(kActiveTexture, real.ActiveTexture)) f(texture);
 }
 void bindTextureDetour(GLenum target, GLuint texture) {
-    if (target == GL_TEXTURE_2D) {
+    if (target == kCube) {
+        Track& t = state().tr;
+        t.cubeUnit = t.active;
+        t.cubeTexture = static_cast<GLint>(texture);
+    } else if (target == GL_TEXTURE_2D) {
         Track& t = state().tr;
         if (t.active >= 0 && t.active < kTrackedUnits) t.bound2d[t.active] = static_cast<GLint>(texture);
     }
     if (auto f = resolve(kBindTexture, real.BindTexture)) f(target, texture);
 }
 void forgetProgram(GLuint program) {
+    programVersion(program).fetch_add(1, std::memory_order_release);
     State& st = state();
+    auto it = st.unitsOf.find(program);
+    if (it != st.unitsOf.end() && it->second.face >= 0) st.sky.invalidate();
     st.unitsOf.erase(program);
     if (st.lastProgram == program) {
         st.lastProgram = 0;
@@ -1141,16 +1213,16 @@ void forgetProgram(GLuint program) {
     }
 }
 void linkProgramDetour(GLuint program) {
-    forgetProgram(program);
     if (auto f = resolve(kLinkProgram, real.LinkProgram)) f(program);
+    forgetProgram(program);
 }
 void deleteProgramDetour(GLuint program) {
-    forgetProgram(program);
     if (auto f = resolve(kDeleteProgram, real.DeleteProgram)) f(program);
+    forgetProgram(program);
 }
 void programBinaryDetour(GLuint program, GLenum format, const void* binary, GLsizei length) {
-    forgetProgram(program);
     if (auto f = resolve(kProgramBinary, real.ProgramBinary)) f(program, format, binary, length);
+    forgetProgram(program);
 }
 void deleteFramebuffersDetour(GLsizei n, const GLuint* framebuffers) {
     ++state().epoch;
@@ -1164,6 +1236,7 @@ void deleteTexturesDetour(GLsizei n, const GLuint* textures) {
     State& st = state();
     ++st.epoch;
     if (textures && n > 0) {
+        st.tr.cubeUnit = -1;
         for (GLsizei i = 0; i < n; ++i)
             for (GLint& bound : st.tr.bound2d)
                 if (bound == static_cast<GLint>(textures[i])) bound = 0;
@@ -1200,10 +1273,18 @@ void renderbufferStorageMultisampleDetour(GLenum target, GLsizei samples, GLenum
 }
 
 void endFrame(State& st) {
+    st.tr.cubeUnit = -1;
+    // A pack can stop submitting Sky without deleting the previous program.
+    if (st.sky.valid && st.frame - st.sky.firstDrawFrame >= 8) st.sky.invalidate();
+    if ((st.frame + 1) % kRevalidateFrames == 0) {
+        if (st.sh.failed) releaseShadow(st);
+        st.sh.allFailed = false;
+        st.depthResolve.failed = false;
+    }
     for (int k = 0; k < kKinds; ++k) {
         if (st.own[k].failed) {
-            if (++st.failedFrames[k] >= 300 && st.retries[k] < 20) {
-                ++st.retries[k];
+            if (++st.failedFrames[k] >= kRevalidateFrames) {
+                st.probe[k].known = false;
                 st.failedFrames[k] = 0;
                 st.own[k].failed = false;
             }
@@ -1433,7 +1514,11 @@ bool installGlHooks() {
     LOAD(UseProgram); LOAD(LinkProgram); LOAD(DeleteProgram); LOAD(DeleteFramebuffers); LOAD(DeleteRenderbuffers);
     LOAD(FramebufferTextureLayer); LOAD(FramebufferRenderbuffer); LOAD(TexImage2D); LOAD(RenderbufferStorage); LOAD(RenderbufferStorageMultisample); LOAD(ReadBuffer);
     LOAD(Uniform4f); LOAD(Viewport); LOAD(Clear); LOAD(ClearDepthf); LOAD(DepthMask); LOAD(DepthFunc); LOAD(DrawBuffers); LOAD(PolygonOffset); LOAD(GetFloatv); LOAD(ClearColor); LOAD(ColorMask); LOAD(GetBooleanv);
+    LOAD(CreateShader); LOAD(ShaderSource); LOAD(CompileShader); LOAD(DeleteShader);
+    LOAD(CreateProgram); LOAD(AttachShader); LOAD(GetProgramiv); LOAD(Uniform1i); LOAD(BindSampler);
 #undef LOAD
+    real.TexStorage2DMultisample = reinterpret_cast<decltype(real.TexStorage2DMultisample)>(::dlsym(gles, "glTexStorage2DMultisample"));
+    real.CopyImageSubData = reinterpret_cast<decltype(real.CopyImageSubData)>(::dlsym(gles, "glCopyImageSubData"));
     real.ProgramBinary = reinterpret_cast<decltype(real.ProgramBinary)>(::dlsym(gles, "glProgramBinary"));
     if (!complete) return false;
 

@@ -2,6 +2,12 @@
 
 An open-source native mod for Minecraft Bedrock on Android, made for [LeviLauncher](https://github.com/LiteLDev/LeviLaunchroid). It gives materials extra textures of the frame being drawn, and can render shadow maps.
 
+## Changes in 1.2.1
+
+- Sky reflections include all tagged layers. Each layer renders the camera view first and publishes all six faces with mipmaps before water samples them.
+- Switching packs refreshes sampler assignments and discards stale sky captures when Minecraft replaces a sky program.
+- [Multisample depth](docs/scenedepthbuffer.md#multisample-depth) uses the nearest covered sample on supported GLES targets, reducing gaps at terrain edges.
+
 ## Features
 
 - `s_ScreenBuffer`: copy of the colour buffer drawn so far (half resolution when the game is not multisampled)
@@ -21,6 +27,18 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 1. Install LeviLauncher.
 2. Import `CustomBuffers.levipack` in the launcher's mod manager and enable it.
 3. Launch Minecraft through LeviLauncher.
+
+## Switching shader packs
+
+Apply the pack in Minecraft. The mod watches GLES program changes, including
+links and binary loads on shared compiler threads. It checks active sampler
+slots once per frame. If a reload event is missed, it repeats uniform
+discovery on the next use after 8, 16 and 32 frames, then every 48–60 frames.
+This continues even for shaders that initially exposed no custom uniforms.
+
+Minecraft must load the materials. Editing files on disk alone does not
+trigger a reload. If the new pack stops drawing tagged sky layers, the
+previous cubemap expires after eight frames.
 
 ## Screen and depth buffers
 
@@ -66,7 +84,7 @@ The mod redraws the world from the sun into a depth map and gives it back to mat
 
 ## SkyCube
 
-Use `s_SkyCube` to reflect the sky on water, even when the reflected direction is outside the camera view. The mod renders the Sky material into six RGBA8 faces and generates mipmaps on the first eligible sky draw and every eight frames thereafter. The cube includes only what the Sky shader draws.
+Use `s_SkyCube` to reflect the sky on water, even when the reflected direction is outside the camera view. The mod renders the Sky material into six RGBA8 faces and generates mipmaps on the first eligible sky draw and every eight frames thereafter. Every tagged layer contributes on refresh frames. Each camera draw runs first, then water can sample the completed layer and its mipmaps in the same frame.
 
 | Uniform / sampler | Declared by | Meaning |
 | --- | --- | --- |
@@ -74,7 +92,7 @@ Use `s_SkyCube` to reflect the sky on water, even when the reflected direction i
 | `CB_SkyFace` (`vec4`) | Sky | During capture, `x` selects the face (+X, −X, +Y, −Y, +Z, −Z), `y` gives the actual size, and `zw` gives the viewport origin. |
 | `s_SkyCube` (`samplerCube`) | Reflective materials | Samples the captured sky using a world-space direction. The example uses slot 9. |
 
-Set the first value in [SkyCubeResolution.json](example/sky/Sky/uniforms/SkyCubeResolution.json) and rebuild only Sky. Keep both uniforms active in the Sky program. Invalid sizes retain the last valid size.
+Set the first value in [SkyCubeResolution.json](example/sky/Sky/uniforms/SkyCubeResolution.json) and rebuild only Sky. A Sky program with only `CB_SkyFace` uses the Windows default of 64 pixels. The first tagged program sets the size for all layers. Invalid sizes retain the last valid size.
 
 In the receiving material, add [SkyCube.json](example/sky/RenderChunk/buffers/SkyCube.json) and sample the cube with a reflected direction. Here, `eye` points from the camera to the surface and `normal` is the unit surface normal.
 
@@ -102,3 +120,12 @@ cmake --build build-cmake --parallel
 ```
 
 Both produce `CustomBuffers.so` and `CustomBuffers.levipack`.
+
+## Host tests
+
+Run the renderer tests without an Android device from the repository root on Linux.
+
+```sh
+g++ -std=c++20 -pthread -O1 -Iinclude tests/fake_gl_test.cpp -o /tmp/fake_gl_test
+/tmp/fake_gl_test
+```

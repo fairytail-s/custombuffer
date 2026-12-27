@@ -16,6 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test GLES hooks on the host
+        run: |
+          g++ -std=c++20 -pthread -O1 -Iinclude tests/fake_gl_test.cpp -o "$RUNNER_TEMP/fake_gl_test"
+          "$RUNNER_TEMP/fake_gl_test"
+
       - uses: xmake-io/github-action-setup-xmake@v1
 
       - uses: nttld/setup-ndk@v1

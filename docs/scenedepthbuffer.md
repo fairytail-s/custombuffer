@@ -4,6 +4,15 @@ Use `s_SceneDepthBuffer` to find the depth of the surface behind a water pixel. 
 
 This guide uses the transparent pass in [RenderChunk](../example/shadow/RenderChunk/fragment.sc). You'll first visualize the captured depth, then convert it into a distance for tinting water.
 
+## Multisample depth
+
+With forward depth, the nearest covered surface has the smallest depth value.
+The GLES 3.1 resolve shader takes the minimum across samples of a multisample
+depth texture. On GLES 3.2 it can also copy a compatible renderbuffer into
+multisample texture storage first. The default framebuffer and unsupported
+copies use the driver's depth blit, which can select a different sample at
+silhouettes. Check for the 1 x 1 fallback before using the result.
+
 ## Sampler reference
 
 | Property | Value |
